@@ -37,7 +37,7 @@ export const KnowledgeView = () => {
             <label>LINK / URL</label>
             <input type="text" id="repo-url" class="filter-input" placeholder="https://..." style="width: 100%;" />
           </div>
-          <button class="apply-btn" id="repo-save-btn" style="margin-top: 18px;">+ Add Document</button>
+          <button type="button" class="btn btn-navy apply-btn" id="repo-save-btn">+ Add Document</button>
         </div>
       </div>
 

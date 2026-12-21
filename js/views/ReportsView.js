@@ -49,7 +49,7 @@ export const ReportsView = () => {
               <option value="T2">Terminal 2F (T2)</option>
             </select>
           </div>
-          <div class="filter-group">
+          <div class="filter-group filter-group-types">
             <label>JENIS DOKUMEN</label>
             <div class="chip-group">
               <label class="chip-check"><input type="checkbox" class="rep-doc-filter" value="IMEI" checked /><span>IMEI</span></label>

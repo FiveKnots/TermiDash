@@ -55,7 +55,7 @@ export const CommodityView = () => {
               <option value="PIBK">PIBK (BC 2.1)</option>
             </select>
           </div>
-          <div class="filter-group" style="flex: 1.4; min-width: 180px;">
+          <div class="filter-group filter-group-search" style="flex: 1.4;">
             <label for="comm-search">CARI KOMODITAS / HS / PENUMPANG</label>
             <input type="search" id="comm-search" class="filter-input" placeholder="HS code, uraian, asal, paspor, no dok…" />
           </div>
@@ -420,9 +420,12 @@ const renderCommodityDashboard = () => {
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        cutout: '66%',
+        cutout: '64%',
         plugins: {
-          legend: { position: 'right', labels: { color: tc.text, boxWidth: 12, font: { size: 11 } } },
+          legend: {
+            position: window.innerWidth <= 768 ? 'bottom' : 'right',
+            labels: { color: tc.text, boxWidth: 10, padding: 10, font: { size: 11 } },
+          },
         },
       },
     });

@@ -79,8 +79,10 @@ const initTheme = () => {
 const renderApp = () => {
   const appContainer = document.getElementById('app');
   appContainer.innerHTML = `
-    ${Header()}
-    ${Navigation()}
+    <div class="top-sticky-bar">
+      ${Header()}
+      ${Navigation()}
+    </div>
     <main class="main-shell">
       ${DashboardView()}
       ${AnalysisView()}

@@ -158,6 +158,7 @@ export const renderTrendChart = (data, existingChart) => {
             font: { family: 'JetBrains Mono', size: 10 },
             maxRotation: 0,
             autoSkip: true,
+            maxTicksLimit: window.innerWidth <= 640 ? 5 : 10,
           },
         },
         y: {
@@ -166,6 +167,7 @@ export const renderTrendChart = (data, existingChart) => {
           ticks: {
             color: theme.tick,
             font: { family: 'JetBrains Mono', size: 10 },
+            maxTicksLimit: 5,
             callback: v => fmtIDR(v)
           }
         }
