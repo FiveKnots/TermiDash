@@ -211,17 +211,79 @@ function TdcPatopsClient_() {
   this.login();
 }
 
+function tdcGetHeader_(headers, nameLower) {
+  if (!headers) return '';
+  for (var k in headers) {
+    if (Object.prototype.hasOwnProperty.call(headers, k) && k.toLowerCase() === nameLower) {
+      var v = headers[k];
+      return Array.isArray(v) ? String(v[0] || '') : String(v || '');
+    }
+  }
+  return '';
+}
+
+function tdcFetchWithRedirectsAndCookies_(url, opts, jar) {
+  var curUrl = url;
+  var curOpts = opts || {};
+  for (var hop = 0; hop < 6; hop++) {
+    var headers = {};
+    if (curOpts.headers) {
+      for (var hk in curOpts.headers) {
+        if (Object.prototype.hasOwnProperty.call(curOpts.headers, hk)) headers[hk] = curOpts.headers[hk];
+      }
+    }
+    var cookieStr = tdcCookieHeader_(jar);
+    if (cookieStr) headers.Cookie = cookieStr;
+
+    var fetchOpts = {
+      method: curOpts.method || 'get',
+      headers: headers,
+      muteHttpExceptions: true,
+      followRedirects: false
+    };
+    if (curOpts.contentType) fetchOpts.contentType = curOpts.contentType;
+    if (curOpts.payload !== undefined) fetchOpts.payload = curOpts.payload;
+
+    var resp = UrlFetchApp.fetch(curUrl, fetchOpts);
+    var allHdrs = resp.getAllHeaders();
+    tdcMergeSetCookies_(allHdrs, jar);
+
+    var code = resp.getResponseCode();
+    var loc = tdcGetHeader_(allHdrs, 'location');
+    if (loc && (code === 301 || code === 302 || code === 303 || code === 307 || code === 308)) {
+      if (loc.indexOf('http://') !== 0 && loc.indexOf('https://') !== 0) {
+        var originMatch = curUrl.match(/^https?:\/\/[^\/]+/);
+        loc = (originMatch ? originMatch[0] : '') + (loc.charAt(0) === '/' ? loc : '/' + loc);
+      }
+      curUrl = loc;
+      if (code === 301 || code === 302 || code === 303) {
+        curOpts = { method: 'get' };
+      }
+      continue;
+    }
+    return resp;
+  }
+  throw new Error('Terlalu banyak redirect pada ' + url);
+}
+
 TdcPatopsClient_.prototype.login = function () {
   var jar = {};
   var ts = Date.now();
-  var r1 = UrlFetchApp.fetch(
+
+  // Hop 1 (307 di patops.bcsoetta.org) mengeluarkan Set-Cookie: sso_token_5,
+  // lalu redirect ke ssoserv.bcsoetta.org (Hop 2, 200) untuk attach session.
+  // followRedirects: false wajib dipakai agar cookie Hop 1 tidak hilang di Apps Script.
+  var r1 = tdcFetchWithRedirectsAndCookies_(
     TDC_CONFIG.SSO_URL + '?command=attach&callback=jQuery_' + ts + '&_=' + (ts + 1),
-    { method: 'get', muteHttpExceptions: true, followRedirects: true }
+    { method: 'get' },
+    jar
   );
   if (r1.getResponseCode() >= 400) {
     throw new Error('SSO attach gagal: HTTP ' + r1.getResponseCode());
   }
-  tdcMergeSetCookies_(r1.getAllHeaders(), jar);
+  if (!jar.sso_token_5) {
+    throw new Error('SSO attach tidak menghasilkan cookie sso_token_5 (HTTP ' + r1.getResponseCode() + ').');
+  }
 
   var boundary = '----TermiDashGasBoundary' + ts;
   var body =
@@ -231,22 +293,21 @@ TdcPatopsClient_.prototype.login = function () {
     'Content-Disposition: form-data; name="password"\r\n\r\n' + this.password + '\r\n' +
     '--' + boundary + '--\r\n';
 
-  var r2 = UrlFetchApp.fetch(TDC_CONFIG.SSO_URL + '?command=login', {
-    method: 'post',
-    contentType: 'multipart/form-data; boundary=' + boundary,
-    payload: body,
-    headers: { Cookie: tdcCookieHeader_(jar) },
-    muteHttpExceptions: true,
-    followRedirects: true
-  });
-  if (r2.getResponseCode() >= 400) {
-    throw new Error('SSO login gagal: HTTP ' + r2.getResponseCode());
+  var r2 = tdcFetchWithRedirectsAndCookies_(
+    TDC_CONFIG.SSO_URL + '?command=login',
+    {
+      method: 'post',
+      contentType: 'multipart/form-data; boundary=' + boundary,
+      payload: body
+    },
+    jar
+  );
+  var r2Code = r2.getResponseCode();
+  var r2Body = r2.getContentText('UTF-8');
+  if (r2Code >= 400) {
+    throw new Error('SSO login ditolak (HTTP ' + r2Code + '): ' + r2Body.slice(0, 200));
   }
-  tdcMergeSetCookies_(r2.getAllHeaders(), jar);
 
-  if (!jar.sso_token_5) {
-    throw new Error('Login SSO PATOPS tidak menghasilkan cookie sso_token_5. Periksa username/password.');
-  }
   this.token = jar.sso_token_5;
   return this.token;
 };
