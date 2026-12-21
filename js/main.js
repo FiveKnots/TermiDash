@@ -133,13 +133,14 @@ const loadData = (rows, label) => {
 
   setStatus(`● ${label}`, 'ok');
 
-  // Set default date range from first to last date in dataset
+  // Set default date range to latest available date ("Hari Terakhir")
   const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
+  const latestDate = dates[dates.length - 1] || today();
   const dateFromEl = document.getElementById('date-from');
   const dateToEl = document.getElementById('date-to');
 
-  if (dateFromEl) dateFromEl.value = dates[0] || '2026-01-01';
-  if (dateToEl) dateToEl.value = dates[dates.length - 1] || today();
+  if (dateFromEl) dateFromEl.value = latestDate;
+  if (dateToEl) dateToEl.value = latestDate;
 
   const emptyState = document.getElementById('empty-state');
   if (emptyState) emptyState.classList.remove('visible');
@@ -199,10 +200,11 @@ const initApp = async () => {
         if (emptyState) emptyState.classList.remove('visible');
 
         const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
+        const latestDate = dates[dates.length - 1] || today();
         const dateFromEl = document.getElementById('date-from');
         const dateToEl = document.getElementById('date-to');
-        if (dateFromEl) dateFromEl.value = dates[0] || '2026-01-01';
-        if (dateToEl) dateToEl.value = dates[dates.length - 1] || today();
+        if (dateFromEl) dateFromEl.value = latestDate;
+        if (dateToEl) dateToEl.value = latestDate;
 
         initDashboard(appState);
         initAnalysis(appState);
