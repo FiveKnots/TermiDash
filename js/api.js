@@ -20,7 +20,8 @@ export const fetchGoogleSheetsData = async (sheetUrl) => {
     const arrayBuffer = await response.arrayBuffer();
     
     // XLSX is available globally via the CDN script in index.html
-    const workbook = window.XLSX.read(arrayBuffer, { type: 'array' });
+    // raw: true preserves leading zeros on Nomor Dokumen / BPPM and exact ISO date strings
+    const workbook = window.XLSX.read(arrayBuffer, { type: 'array', raw: true });
     const worksheet = workbook.Sheets[workbook.SheetNames[0]];
     
     return window.XLSX.utils.sheet_to_json(worksheet, { defval: "" });

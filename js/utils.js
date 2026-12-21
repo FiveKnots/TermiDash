@@ -111,9 +111,59 @@ export function groupBy(arr, keyFn) {
 // PARSER FUNCTIONS
 // ============================================================
 
+/** Parse numeric values cleanly from plain numbers or Indonesian Rp strings */
+export function parseAmount(val) {
+  if (typeof val === 'number') return isNaN(val) ? 0 : val;
+  if (val == null) return 0;
+  const s = val.toString().trim();
+  if (!s || s === '-') return 0;
+  // Fast path for plain numbers (e.g. "7499000" or "7499000.5")
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s);
+  // Indonesian currency format (e.g. "Rp19.236.000,00" or "Rp7.499.000")
+  const cleaned = s.replace(/^Rp\.?\s*/i, '').replace(/\./g, '').replace(',', '.');
+  const num = parseFloat(cleaned);
+  return isNaN(num) ? 0 : num;
+}
+
+/** Parse dates without UTC-vs-local off-by-one shifts */
+export function parseDateValue(raw) {
+  if (!raw) return null;
+  if (raw instanceof Date) {
+    return isNaN(raw) ? null : new Date(raw.getFullYear(), raw.getMonth(), raw.getDate());
+  }
+  if (typeof raw === 'number') {
+    const utcMs = Math.round((raw - 25569) * 86400 * 1000);
+    const d = new Date(utcMs);
+    return isNaN(d) ? null : new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  }
+  const s = raw.toString().trim();
+  if (!s) return null;
+
+  // ISO YYYY-MM-DD (or YYYY-MM-DDTHH:mm:ss)
+  const isoMatch = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (isoMatch) {
+    return new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3]));
+  }
+
+  // Slash dates: support both DD/MM/YYYY and M/D/YYYY
+  const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  if (slashMatch) {
+    const a = Number(slashMatch[1]);
+    const b = Number(slashMatch[2]);
+    const y = Number(slashMatch[3]);
+    // If first part > 12 it is definitely DD/MM/YYYY; default slash strings in ID datasets to DD/MM/YYYY unless second > 12
+    const day = b > 12 ? b : a;
+    const month = b > 12 ? a : b;
+    return new Date(y, month - 1, day);
+  }
+
+  const fallback = new Date(s);
+  return isNaN(fallback) ? null : fallback;
+}
+
 /**
  * Parse an array of raw row objects from SheetJS into normalized records.
- * Handles column name mapping for this specific dataset.
+ * Handles column name mapping for the cleaned 17-column TermiDash live database.
  */
 export function parseRows(rows) {
   if (!rows || rows.length === 0) return [];
@@ -122,50 +172,50 @@ export function parseRows(rows) {
   for (const row of rows) {
     // Try different possible column name variations
     const dateRaw = row['Tgl Laporan'] || row['Tanggal Laporan'] || row['tanggal_laporan'] || row['Date'] || row['date'];
+    const docDateRaw = row['Tgl Dokumen'] || row['Tanggal Dokumen'] || '';
     const docType = (row['Jenis Dokumen'] || row['jenis_dokumen'] || row['DocType'] || '').toString().trim().toUpperCase();
-    const docNum = row['Nomor Dokumen'] || row['nomor_dokumen'] || row['DocNumber'] || '';
-    const bm = parseFloat(row['BM']) || 0;
-    const ppn = parseFloat(row['PPN']) || 0;
-    const pph = parseFloat(row['PPH']) || 0;
-    const bk = parseFloat(row['BK']) || 0;
-    const jumlah = parseFloat(row['Jumlah']) || 0;
-    const bank = row['Bank'] || '';
-    const petugas = row['Petugas Penetapan'] || '';
-    const admin = row['Admin Input'] || '';
-    const keterangan = row['Keterangan '] || row['Keterangan'] || '';
-    const lokasi = row['Lokasi'] || '';
+    const docNum = (row['Nomor Dokumen'] || row['nomor_dokumen'] || row['DocNumber'] || '').toString().trim();
+    const bppm = (row['Nomor BPPM/BILLING'] || row['nomor_bppm'] || '').toString().trim();
+    const bm = parseAmount(row['BM']);
+    const ppn = parseAmount(row['PPN']);
+    const pph = parseAmount(row['PPH']);
+    const bk = parseAmount(row['BK']);
+    const split = parseAmount(row['Split']);
+    const jenisSplit = (row['Jenis Split'] || '').toString().trim();
+    const jumlah = parseAmount(row['Jumlah']);
+    const bank = (row['Bank'] || '').toString().trim();
+    const petugas = (row['Petugas Penetapan'] || '').toString().trim();
+    const admin = (row['Admin Input'] || '').toString().trim();
+    const keterangan = (row['Keterangan'] || row['Keterangan '] || '').toString().trim();
+    const lokasi = (row['Lokasi'] || '').toString().trim();
 
-    // Parse date: SheetJS may return Date objects or strings
-    let dateObj = null;
-    if (dateRaw instanceof Date) {
-      dateObj = dateRaw;
-    } else if (typeof dateRaw === 'number') {
-      // Excel serial date
-      dateObj = new Date((dateRaw - 25569) * 86400 * 1000);
-    } else if (dateRaw) {
-      dateObj = new Date(dateRaw);
-    }
-
+    const dateObj = parseDateValue(dateRaw);
     if (!dateObj || isNaN(dateObj)) continue; // Skip rows with invalid date
     if (!docType) continue;
+
+    const docDateObj = parseDateValue(docDateRaw);
 
     out.push({
       date: dateObj,
       dateStr: toDateStr(dateObj),
+      docDateStr: docDateObj ? toDateStr(docDateObj) : '',
       monthStr: toMonthStr(dateObj),
       yearStr: toYearStr(dateObj),
       docType,
-      docNum: docNum.toString(),
+      docNum,
+      bppm,
       bm,
       ppn,
       pph,
       bk,
+      split,
+      jenisSplit,
       jumlah,
-      bank: bank.toString(),
-      petugas: petugas.toString(),
-      admin: admin.toString(),
-      keterangan: keterangan.toString(),
-      lokasi: lokasi.toString(),
+      bank,
+      petugas,
+      admin,
+      keterangan,
+      lokasi,
     });
   }
   return out;

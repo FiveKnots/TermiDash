@@ -123,15 +123,19 @@ const initApp = async () => {
   const loadingOverlay = document.getElementById('loading-overlay');
   if (loadingOverlay) loadingOverlay.classList.add('visible');
 
-  // Fetch Data from Google Sheets
-  const SHEET_URL = "https://docs.google.com/spreadsheets/d/1Pjo1j9s42CJ_pAnTE0VmzSNxOiTnz1_XIMlg6Z3pJsc/export?format=csv";
+  // Fetch Data from Google Sheets (TermiDash Live Database 2026 — merged & cleaned)
+  const SHEET_URL = "https://docs.google.com/spreadsheets/d/1dUIvBnnjXMEcOBiQ5_L9erWePzIduBmsAhVRNLLOIVM/export?format=csv";
 
   try {
     const rawRows = await fetchGoogleSheetsData(SHEET_URL);
     loadData(rawRows, "Live Google Sheets");
     
-    // Save to local storage for offline fallback
-    localStorage.setItem('revenue_raw_data', JSON.stringify(appState.rawData));
+    // Save to local storage for offline fallback (guarded against 5MB browser quota on large datasets)
+    try {
+      localStorage.setItem('revenue_raw_data', JSON.stringify(appState.rawData));
+    } catch (storageErr) {
+      console.warn("Offline cache skipped (dataset exceeds localStorage quota):", storageErr);
+    }
     
   } catch (error) {
     console.warn("Gagal memuat Google Sheets (Mungkin offline/diblokir). Mencoba Local Storage...", error);
