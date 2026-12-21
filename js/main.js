@@ -4,7 +4,7 @@ import { DashboardView, initDashboard, applyFilters } from './views/DashboardVie
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
-import { CommodityView, initCommodity } from './views/CommodityView.js';
+import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js';
 import { fetchGoogleSheetsData } from './api.js';
 import { parseRows, today } from './utils.js';
 
@@ -51,6 +51,9 @@ const applyTheme = (theme) => {
     applyFilters(appState);
     const activeAnalysis = document.getElementById('tab-analysis')?.classList.contains('active');
     if (activeAnalysis) initAnalysis(appState);
+  }
+  if (typeof appState.reloadCommodityIfActive === 'function') {
+    appState.reloadCommodityIfActive();
   }
 };
 
@@ -155,6 +158,8 @@ const initApp = async () => {
       initReports(appState);
     } else if (targetTab === 'dashboard' && appState.rawData.length > 0) {
       applyFilters(appState);
+    } else if (targetTab === 'commodity') {
+      loadCommodityData();
     }
   });
 
