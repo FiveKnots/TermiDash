@@ -4,7 +4,7 @@
 
 export const CommodityView = () => {
   return `
-    <div id="tab-commodity" class="tab-panel active">
+    <div id="tab-commodity" class="tab-panel">
       
       <!-- KPI GRID -->
       <div class="kpi-grid">
@@ -32,17 +32,13 @@ export const CommodityView = () => {
 
       <!-- CHARTS -->
       <div class="charts-row">
-        <div class="chart-box" style="flex: 2; min-width: 320px;">
+        <div class="chart-box" style="flex: 2; min-width: 280px;">
           <div class="chart-header"><span class="chart-title">TOP 5 HS CODES (BY VOLUME)</span></div>
-          <canvas id="chart-hs-bar"></canvas>
+          <div class="chart-canvas-wrap"><canvas id="chart-hs-bar"></canvas></div>
         </div>
-        <div class="chart-box" style="flex: 1; min-width: 280px;">
+        <div class="chart-box" style="flex: 1; min-width: 260px;">
           <div class="chart-header"><span class="chart-title">COMMODITY ORIGINS</span></div>
-          <div class="donut-wrap" style="justify-content: center;">
-            <div class="donut-chart-container">
-                <canvas id="chart-origin-doughnut"></canvas>
-            </div>
-          </div>
+          <div class="chart-canvas-wrap"><canvas id="chart-origin-doughnut"></canvas></div>
         </div>
       </div>
 
@@ -80,7 +76,7 @@ export const CommodityView = () => {
                 <th>Estimasi BM</th>
               </tr>
             </thead>
-            <tbody id="breakdown-tbody"></tbody>
+            <tbody id="commodity-breakdown-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -212,7 +208,8 @@ export const initCommodity = async (appState) => {
         <td style="color:var(--green); font-weight:bold;">${fmtIDR(estimasiBm)}</td>
       </tr>
     `}).join('');
-    document.getElementById('breakdown-tbody').innerHTML = breakdownHtml;
+    const commTbody = document.getElementById('commodity-breakdown-tbody');
+    if (commTbody) commTbody.innerHTML = breakdownHtml;
 
     // Charts Configuration
     Chart.defaults.color = '#6b7a7a';

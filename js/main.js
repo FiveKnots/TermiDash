@@ -2,10 +2,11 @@ import { Header } from './components/Header.js';
 import { Navigation, initNavigation } from './components/Navigation.js';
 import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js';
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
+import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
+import { CommodityView, initCommodity } from './views/CommodityView.js';
 import { fetchGoogleSheetsData } from './api.js';
 import { parseRows, today } from './utils.js';
-import { CommodityView, initCommodity } from './views/CommodityView.js';
 
 // ============================================================
 // GLOBAL STATE
@@ -15,108 +16,148 @@ export const appState = {
   filteredData: [],
   searchQuery: '',
   currentPage: 1,
-  PAGE_SIZE: 10,
+  PAGE_SIZE: 12,
   docColors: {
-    CD: '#5f9fe8',
-    IMEI: '#e8a438',
-    PIBK: '#4ecb8c',
-    EKSPOR: '#b45fe8'
+    CD: '#2563eb',
+    IMEI: '#d97706',
+    PIBK: '#059669',
+    EKSPOR: '#0891b2',
   },
-  docTypes: ['CD', 'IMEI', 'PIBK', 'EKSPOR'],
-  
-  // Chart instances to destroy/rebuild
+  docTypes: ['IMEI', 'PIBK', 'CD', 'EKSPOR'],
+
+  // Chart instances to destroy/rebuild cleanly
   charts: {
     donut: null,
     trend: null,
-    monthlyTrend: null
+    monthlyTrend: null,
+    channel: null,
+  },
+};
+
+// ============================================================
+// THEME MANAGEMENT (Executive Light default + Dark Mode toggle)
+// ============================================================
+const applyTheme = (theme) => {
+  document.documentElement.setAttribute('data-theme', theme);
+  try {
+    localStorage.setItem('termidash_theme', theme);
+  } catch (_) {}
+  const lbl = document.getElementById('theme-toggle-label');
+  if (lbl) {
+    lbl.textContent = theme === 'dark' ? 'Mode Terang' : 'Mode Gelap';
   }
+  // Re-render charts so grid/tick colors match active theme
+  if (appState.rawData.length > 0) {
+    applyFilters(appState);
+    const activeAnalysis = document.getElementById('tab-analysis')?.classList.contains('active');
+    if (activeAnalysis) initAnalysis(appState);
+  }
+};
+
+const initTheme = () => {
+  let saved = 'light';
+  try {
+    saved = localStorage.getItem('termidash_theme') || 'light';
+  } catch (_) {}
+  document.documentElement.setAttribute('data-theme', saved);
+  const lbl = document.getElementById('theme-toggle-label');
+  if (lbl) lbl.textContent = saved === 'dark' ? 'Mode Terang' : 'Mode Gelap';
+
+  document.getElementById('theme-toggle-btn')?.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'light';
+    applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
 };
 
 // ============================================================
 // APP INITIALIZATION
 // ============================================================
 
-/** Construct the base DOM layout */
 const renderApp = () => {
   const appContainer = document.getElementById('app');
   appContainer.innerHTML = `
     ${Header()}
     ${Navigation()}
-    ${DashboardView()}
-    ${AnalysisView()}
-    ${KnowledgeView()}
-    ${CommodityView()}
-    
-    <!-- Empty State -->
-    <div id="empty-state" class="empty-state visible">
-      <div class="empty-icon">◈</div>
-      <p class="empty-title">No Data Loaded</p>
-      <p class="empty-sub">Connecting to Google Sheets...</p>
-    </div>
+    <main class="main-shell">
+      ${DashboardView()}
+      ${AnalysisView()}
+      ${ReportsView()}
+      ${KnowledgeView()}
+      ${CommodityView()}
+
+      <!-- Empty State -->
+      <div id="empty-state" class="empty-state visible">
+        <div class="empty-icon">◈</div>
+        <p class="empty-title">Memuat Database Live</p>
+        <p class="empty-sub">Menghubungkan ke TermiDash Live Database 2026…</p>
+      </div>
+    </main>
 
     <!-- Loading overlay -->
     <div id="loading-overlay" class="loading-overlay">
-      <div class="loading-spinner">Loading data…</div>
+      <div class="loading-card">
+        <div class="loading-bar"></div>
+        <div class="loading-spinner">Memuat data penerimaan…</div>
+      </div>
     </div>
   `;
 };
 
-/** Set status message in the UI (if you add the data-bar back) */
 const setStatus = (msg, type = '') => {
   const el = document.getElementById('data-status');
   if (el) {
     el.textContent = msg;
-    el.className = 'data-status' + (type ? ' ' + type : '');
+    el.className = 'live-badge' + (type ? ' ' + type : '');
   }
 };
 
-/** Process fetched rows and trigger view rendering */
 const loadData = (rows, label) => {
   const parsed = parseRows(rows);
   if (parsed.length === 0) {
-    setStatus('No valid rows found. Check column names.', 'err');
+    setStatus('● Tidak ada data valid', 'err');
     return;
   }
 
   appState.rawData = parsed.sort((a, b) => a.date - b.date);
-  
+
   const lastUpdatedEl = document.getElementById('last-updated');
   if (lastUpdatedEl) {
-    lastUpdatedEl.textContent = 'Loaded: ' + new Date().toLocaleTimeString('id-ID');
+    const timeStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+    lastUpdatedEl.textContent = `${parsed.length.toLocaleString('id-ID')} transaksi · Sync ${timeStr}`;
   }
-  
-  setStatus(`✓ ${label} loaded — ${parsed.length} records`, 'ok');
 
-  // Set default date range based on data
-  const dates = appState.rawData.map(r => r.dateStr).sort();
+  setStatus(`● ${label}`, 'ok');
+
+  // Set default date range from first to last date in dataset
+  const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
   const dateFromEl = document.getElementById('date-from');
   const dateToEl = document.getElementById('date-to');
-  
-  if (dateFromEl) dateFromEl.value = '2026-01-01'; // Defaulting to start of your current operational year
-  if (dateToEl) dateToEl.value = today();
 
-  // Hide empty state
+  if (dateFromEl) dateFromEl.value = dates[0] || '2026-01-01';
+  if (dateToEl) dateToEl.value = dates[dates.length - 1] || today();
+
   const emptyState = document.getElementById('empty-state');
   if (emptyState) emptyState.classList.remove('visible');
 
-  // Initialize view logic
   initDashboard(appState);
   initAnalysis(appState);
+  initReports(appState);
 };
 
-/** Main Application Bootstrapper */
 const initApp = async () => {
   renderApp();
-  
-  // Setup Tab Navigation
+  initTheme();
+
   initNavigation((targetTab) => {
-    // Re-render analysis charts when switching to it (fixes canvas sizing bugs when hidden)
     if (targetTab === 'analysis' && appState.rawData.length > 0) {
       initAnalysis(appState);
+    } else if (targetTab === 'reports' && appState.rawData.length > 0) {
+      initReports(appState);
+    } else if (targetTab === 'dashboard' && appState.rawData.length > 0) {
+      applyFilters(appState);
     }
   });
 
-  // Initialize Knowledge Repository interactions
   initKnowledge();
   initCommodity(appState);
 
@@ -128,19 +169,16 @@ const initApp = async () => {
 
   try {
     const rawRows = await fetchGoogleSheetsData(SHEET_URL);
-    loadData(rawRows, "Live Google Sheets");
-    
-    // Save to local storage for offline fallback (guarded against 5MB browser quota on large datasets)
+    loadData(rawRows, "LIVE DATABASE");
+
     try {
       localStorage.setItem('revenue_raw_data', JSON.stringify(appState.rawData));
     } catch (storageErr) {
       console.warn("Offline cache skipped (dataset exceeds localStorage quota):", storageErr);
     }
-    
   } catch (error) {
-    console.warn("Gagal memuat Google Sheets (Mungkin offline/diblokir). Mencoba Local Storage...", error);
-    
-    // Fallback: Local Storage
+    console.warn("Gagal memuat Google Sheets. Mencoba Local Storage...", error);
+
     const savedData = localStorage.getItem('revenue_raw_data');
     if (savedData) {
       try {
@@ -152,30 +190,35 @@ const initApp = async () => {
 
         const emptyState = document.getElementById('empty-state');
         if (emptyState) emptyState.classList.remove('visible');
-        
-        // Use default dates
+
+        const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
         const dateFromEl = document.getElementById('date-from');
         const dateToEl = document.getElementById('date-to');
-        if (dateFromEl) dateFromEl.value = '2026-01-01';
-        if (dateToEl) dateToEl.value = today();
+        if (dateFromEl) dateFromEl.value = dates[0] || '2026-01-01';
+        if (dateToEl) dateToEl.value = dates[dates.length - 1] || today();
 
         initDashboard(appState);
         initAnalysis(appState);
-        
-        setStatus(`Offline Mode: Memuat ${appState.rawData.length} baris dari memori lokal.`, 'ok');
+        initReports(appState);
+
+        setStatus(`● OFFLINE CACHE`, 'ok');
       } catch (e) {
-        const emptyState = document.getElementById('empty-state');
-        if (emptyState) emptyState.classList.add('visible');
+        document.getElementById('empty-state')?.classList.add('visible');
       }
     } else {
       const emptyState = document.getElementById('empty-state');
-      if (emptyState) emptyState.classList.add('visible');
-      setStatus("Gagal memuat data. Silakan cek koneksi internet Anda.", "err");
+      if (emptyState) {
+        emptyState.classList.add('visible');
+        const title = emptyState.querySelector('.empty-title');
+        const sub = emptyState.querySelector('.empty-sub');
+        if (title) title.textContent = 'Gagal Memuat Live Database';
+        if (sub) sub.textContent = 'Pastikan koneksi internet aktif dan Google Sheet sudah diatur ke "Anyone with the link → Viewer".';
+      }
+      setStatus("● KONEKSI GAGAL", "err");
     }
   } finally {
     if (loadingOverlay) loadingOverlay.classList.remove('visible');
   }
 };
 
-// Boot the app when the DOM is ready
 document.addEventListener('DOMContentLoaded', initApp);

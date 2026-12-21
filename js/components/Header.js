@@ -5,16 +5,25 @@
 export const Header = () => {
   return `
     <header class="header">
-      <div class="header-left">
-        <div class="logo-mark">▪</div>
-        <div>
-          <h1 class="header-title">DASHBOARD TERMINAL</h1>
-          <p class="header-sub">KPU BEA CUKAI TIPE C SOEKARNO-HATTA</p>
+      <div class="header-inner">
+        <div class="header-left">
+          <div class="logo-emblem" aria-hidden="true">
+            <span>TD</span>
+          </div>
+          <div class="brand-text">
+            <h1 class="header-title">TermiDash</h1>
+            <p class="header-sub">KPU Bea dan Cukai Tipe C Soekarno-Hatta · Terminal 3 & 2F</p>
+          </div>
         </div>
-      </div>
-      <div class="header-right">
-        <span class="live-badge">● LIVE DATA</span>
-        <span id="last-updated" class="last-updated">—</span>
+        <div class="header-right">
+          <div class="status-group">
+            <span class="live-badge" id="data-status">● LIVE DATABASE</span>
+            <span id="last-updated" class="last-updated">Memuat data…</span>
+          </div>
+          <button type="button" class="theme-toggle-btn" id="theme-toggle-btn" aria-label="Ganti tema tampilan" title="Ganti Light / Dark Mode">
+            <span id="theme-toggle-label">Mode Gelap</span>
+          </button>
+        </div>
       </div>
     </header>
   `;

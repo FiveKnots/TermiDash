@@ -2,18 +2,48 @@
 // NAVIGATION COMPONENT
 // ============================================================
 
-/**
- * Returns the HTML string for the Tab Navigation
- */
 export const Navigation = () => {
   return `
-    <nav class="tab-nav">
-      <button class="tab-btn active" data-tab="dashboard">01 — Main Dashboard</button>
-      <button class="tab-btn" data-tab="analysis">02 — Analysis</button>
-      <button class="tab-btn" data-tab="knowledge">03 — Knowledge Repository</button>
-      <button class="tab-btn" data-tab="commodity">04 — Commodity Report</button>
+    <nav class="tab-nav" aria-label="Navigasi utama">
+      <div class="tab-nav-inner">
+        <button type="button" class="tab-btn active" data-tab="dashboard">
+          <span class="tab-idx">01</span>
+          <span class="tab-label">Executive Overview</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="analysis">
+          <span class="tab-idx">02</span>
+          <span class="tab-label">Deep Analysis</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="reports">
+          <span class="tab-idx">03</span>
+          <span class="tab-label">Reports & Export</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="knowledge">
+          <span class="tab-idx">04</span>
+          <span class="tab-label">Knowledge Repo</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="commodity">
+          <span class="tab-idx">05</span>
+          <span class="tab-label">Commodity</span>
+        </button>
+      </div>
     </nav>
   `;
+};
+
+/**
+ * Switch active tab programmatically or via click
+ */
+export const activateTab = (targetTab, onTabChangeCallback) => {
+  const tabButtons = document.querySelectorAll('.tab-btn');
+  const tabPanels = document.querySelectorAll('.tab-panel');
+
+  tabButtons.forEach(b => b.classList.toggle('active', b.dataset.tab === targetTab));
+  tabPanels.forEach(p => p.classList.toggle('active', p.id === `tab-${targetTab}`));
+
+  if (typeof onTabChangeCallback === 'function') {
+    onTabChangeCallback(targetTab);
+  }
 };
 
 /**
@@ -22,27 +52,13 @@ export const Navigation = () => {
  */
 export const initNavigation = (onTabChangeCallback) => {
   const tabButtons = document.querySelectorAll('.tab-btn');
-  const tabPanels = document.querySelectorAll('.tab-panel');
 
   tabButtons.forEach(btn => {
     btn.addEventListener('click', (e) => {
-      // 1. Remove active class from all buttons and panels
-      tabButtons.forEach(b => b.classList.remove('active'));
-      tabPanels.forEach(p => p.classList.remove('active'));
-      
-      // 2. Add active class to the clicked button and its corresponding panel
-      const targetTab = e.target.dataset.tab;
-      e.target.classList.add('active');
-      
-      const targetPanel = document.getElementById(`tab-${targetTab}`);
-      if (targetPanel) {
-        targetPanel.classList.add('active');
-      }
-
-      // 3. Trigger callback if provided (useful for re-rendering charts that were hidden)
-      if (typeof onTabChangeCallback === 'function') {
-        onTabChangeCallback(targetTab);
-      }
+      const button = e.currentTarget;
+      const targetTab = button.dataset.tab;
+      activateTab(targetTab, onTabChangeCallback);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });
 };
