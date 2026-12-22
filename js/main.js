@@ -37,15 +37,24 @@ export const appState = {
 // ============================================================
 // THEME MANAGEMENT (Executive Light default + Dark Mode toggle)
 // ============================================================
+const THEME_ICONS = {
+  dark: '<circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>',
+  light: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+};
+
+const syncThemeButton = (theme) => {
+  const lbl = document.getElementById('theme-toggle-label');
+  if (lbl) lbl.textContent = theme === 'dark' ? 'Mode Terang' : 'Mode Gelap';
+  const icon = document.getElementById('theme-toggle-icon');
+  if (icon) icon.innerHTML = theme === 'dark' ? THEME_ICONS.dark : THEME_ICONS.light;
+};
+
 const applyTheme = (theme) => {
   document.documentElement.setAttribute('data-theme', theme);
   try {
     localStorage.setItem('termidash_theme', theme);
   } catch (_) {}
-  const lbl = document.getElementById('theme-toggle-label');
-  if (lbl) {
-    lbl.textContent = theme === 'dark' ? 'Mode Terang' : 'Mode Gelap';
-  }
+  syncThemeButton(theme);
   // Re-render charts so grid/tick colors match active theme
   if (appState.rawData.length > 0) {
     applyFilters(appState);
@@ -63,8 +72,7 @@ const initTheme = () => {
     saved = localStorage.getItem('termidash_theme') || 'light';
   } catch (_) {}
   document.documentElement.setAttribute('data-theme', saved);
-  const lbl = document.getElementById('theme-toggle-label');
-  if (lbl) lbl.textContent = saved === 'dark' ? 'Mode Terang' : 'Mode Gelap';
+  syncThemeButton(saved);
 
   document.getElementById('theme-toggle-btn')?.addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme') || 'light';
@@ -92,16 +100,18 @@ const renderApp = () => {
 
       <!-- Empty State -->
       <div id="empty-state" class="empty-state visible">
-        <div class="empty-icon">◈</div>
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+        </div>
         <p class="empty-title">Memuat Database Live</p>
         <p class="empty-sub">Menghubungkan ke TermiDash Live Database 2026…</p>
       </div>
     </main>
 
     <!-- Loading overlay -->
-    <div id="loading-overlay" class="loading-overlay">
+    <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite">
       <div class="loading-card">
-        <div class="loading-bar"></div>
+        <div class="loading-ring" aria-hidden="true"></div>
         <div class="loading-spinner">Memuat data penerimaan…</div>
       </div>
     </div>
@@ -119,7 +129,7 @@ const setStatus = (msg, type = '') => {
 const loadData = (rows, label) => {
   const parsed = parseRows(rows);
   if (parsed.length === 0) {
-    setStatus('● Tidak ada data valid', 'err');
+    setStatus('Tidak ada data valid', 'err');
     return;
   }
 
@@ -131,7 +141,7 @@ const loadData = (rows, label) => {
     lastUpdatedEl.textContent = `${parsed.length.toLocaleString('id-ID')} transaksi · Sync ${timeStr}`;
   }
 
-  setStatus(`● ${label}`, 'ok');
+  setStatus(label, 'ok');
 
   // Set default date range to latest available date ("Hari Terakhir")
   const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
@@ -210,7 +220,7 @@ const initApp = async () => {
         initAnalysis(appState);
         initReports(appState);
 
-        setStatus(`● OFFLINE CACHE`, 'ok');
+        setStatus('OFFLINE CACHE', 'ok');
       } catch (e) {
         document.getElementById('empty-state')?.classList.add('visible');
       }
@@ -223,7 +233,7 @@ const initApp = async () => {
         if (title) title.textContent = 'Gagal Memuat Live Database';
         if (sub) sub.textContent = 'Pastikan koneksi internet aktif dan Google Sheet sudah diatur ke "Anyone with the link → Viewer".';
       }
-      setStatus("● KONEKSI GAGAL", "err");
+      setStatus('KONEKSI GAGAL', 'err');
     }
   } finally {
     if (loadingOverlay) loadingOverlay.classList.remove('visible');

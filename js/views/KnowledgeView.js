@@ -116,12 +116,12 @@ function renderRepoTable() {
   tbody.innerHTML = repoData.map((item, index) => `
     <tr>
       <td>${index + 1}</td>
-      <td style="font-weight: 500; color: var(--text);">${item.title}</td>
-      <td><span class="doc-badge" style="background: var(--bg-3); border: 1px solid var(--border-2);">${item.category}</span></td>
-      <td><a href="${item.url}" target="_blank" class="repo-link">Buka Tautan ↗</a></td>
+      <td style="font-weight: 600; color: var(--text);">${item.title}</td>
+      <td><span class="loc-pill">${item.category}</span></td>
+      <td><a href="${item.url}" target="_blank" rel="noopener noreferrer" class="repo-link">Buka Tautan <svg class="ui-icon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></a></td>
       <td style="text-align: center;">
-        <button class="repo-action-btn edit-btn" data-id="${item.id}">Edit</button>
-        <button class="repo-action-btn delete delete-btn" data-id="${item.id}">Del</button>
+        <button type="button" class="repo-action-btn edit-btn" data-id="${item.id}">Edit</button>
+        <button type="button" class="repo-action-btn delete delete-btn" data-id="${item.id}">Hapus</button>
       </td>
     </tr>
   `).join('');

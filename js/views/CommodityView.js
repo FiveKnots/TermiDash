@@ -633,7 +633,7 @@ export const loadCommodityData = async (force = false) => {
   }
 
   commState.loading = true;
-  setCommBadge('● Memuat Live Commodity…', '');
+  setCommBadge('Memuat Live Commodity…', '');
   const subEl = document.getElementById('kpi-top-hs-desc');
   if (subEl) subEl.textContent = 'Mengunduh data CD & PIBK dari Google Sheets…';
 
@@ -641,11 +641,11 @@ export const loadCommodityData = async (force = false) => {
     const rawRows = await fetchGoogleSheetsData(COMMODITY_SHEET_URL);
     commState.items = parseCommodityRows(rawRows);
     commState.loaded = true;
-    setCommBadge(`● LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
+    setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
     applyCommodityPreset('2026');
   } catch (err) {
     console.error('Gagal memuat Commodity Live Database:', err);
-    setCommBadge('● Gagal Memuat', 'err');
+    setCommBadge('Gagal Memuat', 'err');
     const topHsEl = document.getElementById('kpi-top-hs');
     if (topHsEl) topHsEl.textContent = 'Data Error';
     if (subEl) subEl.textContent = 'Pastikan TermiDash Commodity Live Database sudah diatur ke "Anyone with the link → Viewer".';

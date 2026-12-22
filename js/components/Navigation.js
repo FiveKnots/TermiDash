@@ -2,28 +2,39 @@
 // NAVIGATION COMPONENT
 // ============================================================
 
+const NAV_ICONS = {
+  dashboard: '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+  analysis: '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>',
+  reports: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+  knowledge: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
+  commodity: '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>',
+};
+
+const navIcon = (name) =>
+  `<svg class="tab-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${NAV_ICONS[name]}</svg>`;
+
 export const Navigation = () => {
   return `
     <nav class="tab-nav" aria-label="Navigasi utama">
-      <div class="tab-nav-inner">
-        <button type="button" class="tab-btn active" data-tab="dashboard">
-          <span class="tab-idx">01</span>
+      <div class="tab-nav-inner" role="tablist">
+        <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="dashboard">
+          ${navIcon('dashboard')}
           <span class="tab-label">Executive Overview</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="analysis">
-          <span class="tab-idx">02</span>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="analysis">
+          ${navIcon('analysis')}
           <span class="tab-label">Deep Analysis</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="reports">
-          <span class="tab-idx">03</span>
-          <span class="tab-label">Reports & Export</span>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="reports">
+          ${navIcon('reports')}
+          <span class="tab-label">Reports &amp; Export</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="knowledge">
-          <span class="tab-idx">04</span>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="knowledge">
+          ${navIcon('knowledge')}
           <span class="tab-label">Knowledge Repo</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="commodity">
-          <span class="tab-idx">05</span>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="commodity">
+          ${navIcon('commodity')}
           <span class="tab-label">Commodity</span>
         </button>
       </div>
@@ -38,7 +49,11 @@ export const activateTab = (targetTab, onTabChangeCallback) => {
   const tabButtons = document.querySelectorAll('.tab-btn');
   const tabPanels = document.querySelectorAll('.tab-panel');
 
-  tabButtons.forEach(b => b.classList.toggle('active', b.dataset.tab === targetTab));
+  tabButtons.forEach(b => {
+    const isActive = b.dataset.tab === targetTab;
+    b.classList.toggle('active', isActive);
+    b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+  });
   tabPanels.forEach(p => p.classList.toggle('active', p.id === `tab-${targetTab}`));
 
   if (typeof onTabChangeCallback === 'function') {

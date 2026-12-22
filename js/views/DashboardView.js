@@ -39,7 +39,10 @@ export const DashboardView = () => {
             <button type="button" class="btn btn-primary btn-sm" id="dash-quick-pdf">PDF Eksekutif</button>
             <button type="button" class="btn btn-secondary btn-sm" id="dash-quick-xlsx">Excel</button>
             <button type="button" class="btn btn-secondary btn-sm" id="dash-quick-csv">CSV</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="dash-open-reports">6 Template →</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="dash-open-reports">
+              <span>6 Template</span>
+              <svg class="ui-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+            </button>
           </div>
         </div>
 
@@ -55,7 +58,7 @@ export const DashboardView = () => {
           <div class="filter-group">
             <label for="location-filter">TERMINAL</label>
             <select id="location-filter" class="filter-input">
-              <option value="ALL">Semua (T3 & T2)</option>
+              <option value="ALL">Semua (T3 &amp; T2)</option>
               <option value="T3">Terminal 3 (T3)</option>
               <option value="T2">Terminal 2F (T2)</option>
             </select>
@@ -77,8 +80,8 @@ export const DashboardView = () => {
       <section class="insights-panel" id="key-insights-section" aria-label="Key Insights Eksekutif">
         <div class="insights-header">
           <div class="insights-title-wrap">
-            <span class="insights-kicker">KEY INSIGHTS EKSEKUTIF</span>
-            <h2 class="insights-heading" id="insights-period-label">Ringkasan Otomatis Periode Aktif</h2>
+            <h2 class="insights-heading">Key Insights Eksekutif</h2>
+            <span class="insights-period-meta" id="insights-period-label">Ringkasan otomatis periode aktif</span>
           </div>
           <div class="insights-actions">
             <button type="button" class="btn btn-ghost btn-xs" id="toggle-narrative-btn">Lihat Ringkasan Naratif</button>
