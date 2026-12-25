@@ -10,7 +10,7 @@
  * Example: 'https://script.google.com/macros/s/AKfycb.../exec'
  * See apps-script-commodity/README.md for 1-minute deployment steps.
  */
-export const COMMODITY_API_URL = '';
+export const COMMODITY_API_URL = 'https://script.google.com/macros/s/AKfycbzajMp7rnllb1ey7Po8R22SmbvENWWPBMCqOnl4a11VekYp2Twi6PgsYiR6SPliD8z_/exec';
 
 const SESSION_STORAGE_KEY = 'termidash_api_session_v2';
 const listeners = new Set();
