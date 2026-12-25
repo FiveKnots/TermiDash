@@ -26,7 +26,9 @@ var TDC_CONFIG = {
 
   TIMEZONE: 'Asia/Jakarta',
   DAILY_HOUR_WIB: 9,
-  LOOKBACK_DAYS: 3,         // Rolling H-3 s.d. H-1 agar update status SPPB/BPPM ikut masuk
+  HOURLY_INTERVAL_HOURS: 2, // Interval cron otomatis setiap 2 jam
+  HOURLY_LOOKBACK_DAYS: 2,  // Rolling H-2 s.d. Hari Ini (termasuk Hari H)
+  LOOKBACK_DAYS: 3,         // Rolling H-3 s.d. H-1 untuk mode harian 09:00 WIB
   MAX_CATCHUP_DAYS: 14,     // Batas catch-up otomatis bila trigger sempat terlewat
   PAGE_SIZE: 100,
   MAX_PAGES_PER_ENDPOINT: 15,
@@ -42,7 +44,27 @@ var TDC_CONFIG = {
 // ---------------------------------------------------------------------------
 
 /**
- * FUNGSI UTAMA CRON JOB (dipanggil otomatis setiap hari ~09:00 WIB).
+ * FUNGSI CRON OTOMATIS SETIAP 2 JAM (12x/hari).
+ * Menarik CD & PIBK rolling H-2 s.d. HARI INI (termasuk Hari H) secara idempoten.
+ * Jika tidak ada dokumen baru / perubahan status sejak 2 jam lalu, otomatis skip
+ * tulis ulang sheet & rebuild Fast Index agar hemat kuota.
+ */
+function syncPatopsEvery2Hours() {
+  var todayIso = tdcTodayWibIso_();
+  var defaultStart = tdcShiftIso_(todayIso, -TDC_CONFIG.HOURLY_LOOKBACK_DAYS);
+
+  return tdcRunSync_({
+    mode: 'AUTO_2H',
+    startIso: defaultStart,
+    endIso: todayIso,
+    allowCatchup: true,
+    skipIfUnchanged: true,
+    maxPages: TDC_CONFIG.MAX_PAGES_PER_ENDPOINT
+  });
+}
+
+/**
+ * FUNGSI CRON HARIAN (dipanggil otomatis setiap hari ~09:00 WIB).
  * Menarik CD & PIBK untuk rentang rolling H-3 s.d. H-1 (abaikan hari H).
  */
 function syncPatopsDaily() {
@@ -55,6 +77,7 @@ function syncPatopsDaily() {
     startIso: defaultStart,
     endIso: hMinus1,
     allowCatchup: true,
+    skipIfUnchanged: false,
     maxPages: TDC_CONFIG.MAX_PAGES_PER_ENDPOINT
   });
 }
@@ -75,6 +98,7 @@ function syncPatopsDateRange(startIso, endIso) {
     startIso: s,
     endIso: e,
     allowCatchup: false,
+    skipIfUnchanged: false,
     maxPages: 30
   });
 }
@@ -122,6 +146,23 @@ function setPatopsCredentials(username, password) {
 // ---------------------------------------------------------------------------
 
 /**
+ * JALANKAN SEKALI untuk memasang cron otomatis setiap 2 jam (termasuk Hari H).
+ * Otomatis menghapus trigger harian lama agar tidak bertumpuk.
+ */
+function installCommodity2HourTrigger() {
+  removeCommodityTriggers();
+  ScriptApp.newTrigger('syncPatopsEvery2Hours')
+    .timeBased()
+    .everyHours(TDC_CONFIG.HOURLY_INTERVAL_HOURS)
+    .create();
+
+  var msg = 'Trigger otomatis syncPatopsEvery2Hours berhasil dipasang (berjalan setiap ' +
+    TDC_CONFIG.HOURLY_INTERVAL_HOURS + ' jam, rolling H-2 s.d. Hari Ini + auto-update Fast Index).';
+  Logger.log(msg);
+  tdcTryAlert_(msg);
+}
+
+/**
  * JALANKAN SEKALI untuk memasang cron harian pukul 09:00 WIB (Asia/Jakarta).
  */
 function installCommodityDailyTrigger() {
@@ -139,17 +180,18 @@ function installCommodityDailyTrigger() {
   tdcTryAlert_(msg);
 }
 
-/** Hapus semua trigger syncPatopsDaily yang terpasang. */
+/** Hapus semua trigger sync Commodity (baik harian maupun setiap 2 jam). */
 function removeCommodityTriggers() {
   var triggers = ScriptApp.getProjectTriggers();
   var removed = 0;
   for (var i = 0; i < triggers.length; i++) {
-    if (triggers[i].getHandlerFunction() === 'syncPatopsDaily') {
+    var fn = triggers[i].getHandlerFunction();
+    if (fn === 'syncPatopsDaily' || fn === 'syncPatopsEvery2Hours') {
       ScriptApp.deleteTrigger(triggers[i]);
       removed++;
     }
   }
-  Logger.log('Trigger syncPatopsDaily dihapus: ' + removed);
+  Logger.log('Trigger sync Commodity dihapus: ' + removed);
   return removed;
 }
 
@@ -157,19 +199,25 @@ function removeCommodityTriggers() {
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('TermiDash Commodity')
+    .addItem('Sync Cepat Sekarang (H-2 s.d. Hari Ini)', 'menuSync2Hours_')
     .addItem('Sync Harian (H-3 s.d. H-1) Sekarang', 'menuSyncDaily_')
     .addItem('Sync Rentang Tanggal...', 'menuSyncRange_')
     .addItem('Tes Koneksi PATOPS', 'testPatopsConnection')
     .addSeparator()
     .addItem('Atur Login PATOPS...', 'menuSetCredentials_')
+    .addItem('Pasang Cron Otomatis (Setiap 2 Jam)', 'installCommodity2HourTrigger')
     .addItem('Pasang Cron Harian (09:00 WIB)', 'installCommodityDailyTrigger')
-    .addItem('Hapus Cron Harian', 'menuRemoveTriggers_')
+    .addItem('Hapus Semua Cron Sync', 'menuRemoveTriggers_')
     .addSeparator()
     .addItem('Atur Login Web API (Commodity & Cari Penumpang)...', 'menuSetApiCredentials_')
     .addItem('Bangun Index Cepat API Sekarang', 'menuRebuildFastIndex_')
     .addItem('Flush Audit Log ke Sheet', 'menuFlushAuditLogs_')
     .addItem('Putus Semua Sesi Web API', 'menuRevokeApiSessions_')
     .addToUi();
+}
+
+function menuSync2Hours_() {
+  tdcTryAlert_(syncPatopsEvery2Hours());
 }
 
 function menuSyncDaily_() {
@@ -473,6 +521,40 @@ function tdcRunSync_(opts) {
 
     tdcSortRowsDesc(freshRows);
 
+    // Deteksi perubahan pintar untuk mode 2 jam: bila identik dgn sync sebelumnya, skip tulis ulang sheet & Fast Index
+    var freshDigest = '';
+    try {
+      var digestBytes = Utilities.computeDigest(
+        Utilities.DigestAlgorithm.SHA_256,
+        effectiveStart + '|' + effectiveEnd + '|' + JSON.stringify(freshRows),
+        Utilities.Charset.UTF_8
+      );
+      var hexParts = [];
+      for (var dIdx = 0; dIdx < digestBytes.length; dIdx++) {
+        var bVal = digestBytes[dIdx] < 0 ? digestBytes[dIdx] + 256 : digestBytes[dIdx];
+        hexParts.push((bVal < 16 ? '0' : '') + bVal.toString(16));
+      }
+      freshDigest = hexParts.join('');
+    } catch (_) {}
+
+    var scriptProps = PropertiesService.getScriptProperties();
+    if (opts.skipIfUnchanged && freshDigest && warnings.length === 0) {
+      var prevDigest = scriptProps.getProperty('TDC_LAST_SYNC_DIGEST') || '';
+      if (prevDigest === freshDigest) {
+        try {
+          if (typeof tdApiFlushAuditLogs_ === 'function') tdApiFlushAuditLogs_();
+        } catch (_) {}
+        status = 'NO_CHANGE';
+        notes.push('Data identik dengan sync sebelumnya (skip tulis ulang & rebuild index)');
+        var skipElapsed = Date.now() - startMs;
+        tdcAppendLog_(liveSs, opts.mode, effectiveStart + ' .. ' + effectiveEnd, status, cdDocs, pibkDocs, 0, 0, 0, skipElapsed, notes.join('; '));
+        var skipMsg = '[TermiDash Commodity] ' + status + ' | Rentang: ' + effectiveStart + ' s.d. ' + effectiveEnd +
+          ' | Tidak ada dokumen baru / perubahan status (' + Math.round(skipElapsed / 1000) + 's)';
+        Logger.log(skipMsg);
+        return skipMsg;
+      }
+    }
+
     // Kumpulkan semua kunci dokumen yang akan di-upsert
     var freshKeySet = {};
     for (var i = 0; i < freshRows.length; i++) {
@@ -488,6 +570,10 @@ function tdcRunSync_(opts) {
     writtenRows = freshRows.length;
 
     SpreadsheetApp.flush();
+
+    if (freshDigest && warnings.length === 0) {
+      try { scriptProps.setProperty('TDC_LAST_SYNC_DIGEST', freshDigest); } catch (_) {}
+    }
 
     // Perbarui Drive Fast Index & flush buffered AUDIT_LOG agar API tetap cepat & segar
     try {
