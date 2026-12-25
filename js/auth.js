@@ -14,6 +14,10 @@ export const COMMODITY_API_URL = 'https://script.google.com/macros/s/AKfycbzajMp
 
 const SESSION_STORAGE_KEY = 'termidash_api_session_v2';
 const listeners = new Set();
+let cachedApiMeta = null;
+
+export const getCachedApiMeta = () => cachedApiMeta;
+export const setCachedApiMeta = (meta) => { cachedApiMeta = meta || null; };
 
 export const isApiConfigured = () =>
   typeof COMMODITY_API_URL === 'string' && COMMODITY_API_URL.trim().startsWith('https://');
@@ -26,6 +30,7 @@ export const getInternalSession = () => {
     if (!parsed || !parsed.token) return null;
     if (parsed.expiresAt && Date.now() >= Number(parsed.expiresAt)) {
       sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      cachedApiMeta = null;
       return null;
     }
     return parsed;
@@ -57,10 +62,12 @@ export const setInternalSession = (sessionObj) => {
     }
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
   } catch (_) {}
+  cachedApiMeta = null;
   notifyAuthListeners(false, '');
 };
 
 export const clearInternalSession = (reason = '') => {
+  cachedApiMeta = null;
   try {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
   } catch (_) {}
@@ -150,6 +157,7 @@ export const loginInternalApi = async (username, password) => {
     throw err;
   }
   const res = await callCommodityApi('login', { username: u, password: p }, { anonymous: true });
+  if (res.meta && res.meta.ok) setCachedApiMeta(res.meta);
   setInternalSession({
     token: res.token,
     username: res.username || u,

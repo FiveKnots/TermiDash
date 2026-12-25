@@ -12,9 +12,10 @@ import {
   callCommodityApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261225g';
+} from '../auth.js?v=20261225h';
 
 const PAGE_SIZE = 20;
+const CHUNK_PAGES = 5;
 
 const esc = (s) =>
   String(s ?? '')
@@ -227,6 +228,7 @@ const commState = {
   profPage: 1,
   itemPage: 1,
   lastData: null,
+  cache: new Map(),
   reqSeq: 0,
   chartHsBar: null,
   chartOriginDoughnut: null,
@@ -400,13 +402,33 @@ const renderCommodityResponse = (data) => {
     });
   }
 
+const sliceChunkPage = (rows, chunkStart, page) => {
+  const list = rows || [];
+  if (chunkStart === undefined || chunkStart === null) return list;
+  const offset = (page - 1) * PAGE_SIZE - chunkStart;
+  if (offset < 0 || offset >= list.length) return [];
+  return list.slice(offset, offset + PAGE_SIZE);
+};
+
+const isPageInChunk = (rows, chunkStart, page) => {
+  if (chunkStart === undefined || chunkStart === null) return false;
+  const startIdx = (page - 1) * PAGE_SIZE;
+  return startIdx >= chunkStart && startIdx < chunkStart + (rows || []).length;
+};
+
+const renderCommodityTables = (data) => {
+  if (!data) return;
+  const profPage = commState.profPage || data.profPage || 1;
+  const itemPage = commState.itemPage || data.itemPage || 1;
+
   // Profiling table
   const profCountEl = document.getElementById('comm-prof-count');
   if (profCountEl) profCountEl.textContent = `${fmtNum(data.repeatCount || 0)} identitas ≥3× kedatangan`;
 
+  const profSlice = sliceChunkPage(data.profRows, data.profChunkStart, profPage);
   const profTbody = document.getElementById('profiling-tbody');
   if (profTbody) {
-    profTbody.innerHTML = (data.profRows || []).map(item => {
+    profTbody.innerHTML = profSlice.map(item => {
       const freq = item.freq || 1;
       const badgeStyle = freq >= 5
         ? 'background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;'
@@ -426,18 +448,23 @@ const renderCommodityResponse = (data) => {
       `;
     }).join('');
   }
-  renderPagination('comm-prof-pagination', data.profPage || 1, data.profTotal || 0, (nextP) => {
+  renderPagination('comm-prof-pagination', profPage, data.profTotal || 0, (nextP) => {
     commState.profPage = nextP;
-    fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
+    if (isPageInChunk(data.profRows, data.profChunkStart, nextP)) {
+      renderCommodityTables(data);
+    } else {
+      fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
+    }
   });
 
   // Item breakdown table
   const itemCountEl = document.getElementById('comm-item-count');
   if (itemCountEl) itemCountEl.textContent = `Total Nilai Pabean: ${fmtIDR(data.totalValue || 0)}`;
 
+  const itemSlice = sliceChunkPage(data.itemRows, data.itemChunkStart, itemPage);
   const itemTbody = document.getElementById('commodity-breakdown-tbody');
   if (itemTbody) {
-    itemTbody.innerHTML = (data.itemRows || []).map(item => `
+    itemTbody.innerHTML = itemSlice.map(item => `
       <tr>
         <td class="mono">${esc(item.dateStr || '—')}</td>
         <td><span class="doc-badge badge-${esc(item.jenis)}">${esc(item.jenis)}</span></td>
@@ -451,10 +478,18 @@ const renderCommodityResponse = (data) => {
       </tr>
     `).join('');
   }
-  renderPagination('comm-item-pagination', data.itemPage || 1, data.itemTotal || 0, (nextP) => {
+  renderPagination('comm-item-pagination', itemPage, data.itemTotal || 0, (nextP) => {
     commState.itemPage = nextP;
-    fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
+    if (isPageInChunk(data.itemRows, data.itemChunkStart, nextP)) {
+      renderCommodityTables(data);
+    } else {
+      fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
+    }
   });
+};
+
+  // Profiling & item tables
+  renderCommodityTables(data);
 };
 
 const setCommodityLoadingUi = (loading, fullLoader = true) => {
@@ -485,6 +520,7 @@ const clearCommodityDom = () => {
   setCommodityLoadingUi(false, true);
   commState.loaded = false;
   commState.lastData = null;
+  commState.cache.clear();
   if (commState.chartHsBar) { commState.chartHsBar.destroy(); commState.chartHsBar = null; }
   if (commState.chartOriginDoughnut) { commState.chartOriginDoughnut.destroy(); commState.chartOriginDoughnut = null; }
   ['kpi-top-hs', 'kpi-top-port', 'kpi-avg-val', 'kpi-high-val'].forEach(id => {
@@ -521,9 +557,44 @@ const applyCommodityGateUi = (unlocked = isInternalUnlocked()) => {
   }
 };
 
-const fetchCommodityView = async ({ usePreset = false, logAudit = true, fullLoader = true } = {}) => {
+const buildCommCacheKey = (payload) => {
+  const pChunk = Math.floor(((payload.profPage || 1) - 1) / CHUNK_PAGES);
+  const iChunk = Math.floor(((payload.itemPage || 1) - 1) / CHUNK_PAGES);
+  return [
+    payload.preset, payload.dateFrom, payload.dateTo,
+    payload.jenis, payload.search, payload.profMode, pChunk,
+    payload.itemSort, iChunk,
+  ].join('|');
+};
+
+const fetchCommodityView = async ({ usePreset = false, logAudit = true, fullLoader = true, force = false } = {}) => {
   if (!isInternalUnlocked()) {
     applyCommodityGateUi(false);
+    return;
+  }
+
+  const payload = {
+    preset: usePreset ? commState.activePreset : '',
+    dateFrom: usePreset ? '' : (document.getElementById('comm-date-from')?.value || ''),
+    dateTo: usePreset ? '' : (document.getElementById('comm-date-to')?.value || ''),
+    jenis: document.getElementById('comm-jenis')?.value || 'ALL',
+    search: (document.getElementById('comm-search')?.value || '').trim(),
+    profMode: document.getElementById('comm-profile-mode')?.value || 'jastip',
+    profPage: commState.profPage,
+    itemSort: document.getElementById('comm-item-sort')?.value || 'value',
+    itemPage: commState.itemPage,
+    pageSize: PAGE_SIZE,
+    logAudit,
+    force,
+  };
+
+  const cKey = buildCommCacheKey(payload);
+  if (!force && commState.cache.has(cKey)) {
+    const cached = commState.cache.get(cKey);
+    commState.loaded = true;
+    setCommodityLoadingUi(false, true);
+    setCommBadge(`PRIVATE API (${fmtNum(cached.datasetTotalItems || 0)} item)`, 'ok');
+    renderCommodityResponse(cached);
     return;
   }
 
@@ -540,22 +611,14 @@ const fetchCommodityView = async ({ usePreset = false, logAudit = true, fullLoad
   await waitNextPaint();
 
   try {
-    const payload = {
-      preset: usePreset ? commState.activePreset : '',
-      dateFrom: usePreset ? '' : (document.getElementById('comm-date-from')?.value || ''),
-      dateTo: usePreset ? '' : (document.getElementById('comm-date-to')?.value || ''),
-      jenis: document.getElementById('comm-jenis')?.value || 'ALL',
-      search: (document.getElementById('comm-search')?.value || '').trim(),
-      profMode: document.getElementById('comm-profile-mode')?.value || 'jastip',
-      profPage: commState.profPage,
-      itemSort: document.getElementById('comm-item-sort')?.value || 'value',
-      itemPage: commState.itemPage,
-      pageSize: PAGE_SIZE,
-      logAudit,
-    };
-
     const data = await callCommodityApi('commodity', payload);
     if (seq !== commState.reqSeq || !isInternalUnlocked()) return;
+
+    commState.cache.set(cKey, data);
+    if (commState.cache.size > 20) {
+      const oldest = commState.cache.keys().next().value;
+      commState.cache.delete(oldest);
+    }
 
     commState.loaded = true;
     setCommodityLoadingUi(false, true);
@@ -674,9 +737,10 @@ const wireCommodityControls = () => {
   document.getElementById('comm-export-csv')?.addEventListener('click', () => exportCommodityFile('csv'));
   document.getElementById('comm-export-xlsx')?.addEventListener('click', () => exportCommodityFile('xlsx'));
   document.getElementById('comm-reload-btn')?.addEventListener('click', () => {
+    commState.cache.clear();
     commState.profPage = 1;
     commState.itemPage = 1;
-    fetchCommodityView({ usePreset: Boolean(commState.activePreset), logAudit: true, fullLoader: true });
+    fetchCommodityView({ usePreset: Boolean(commState.activePreset), logAudit: true, fullLoader: true, force: true });
   });
 };
 
