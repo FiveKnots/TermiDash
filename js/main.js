@@ -5,6 +5,7 @@ import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
 import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js';
+import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js';
 import { fetchGoogleSheetsData } from './api.js';
 import { parseRows, today } from './utils.js';
 
@@ -97,6 +98,7 @@ const renderApp = () => {
       ${ReportsView()}
       ${KnowledgeView()}
       ${CommodityView()}
+      ${PassengerLookupView()}
 
       <!-- Empty State -->
       <div id="empty-state" class="empty-state visible">
@@ -173,11 +175,14 @@ const initApp = async () => {
       applyFilters(appState);
     } else if (targetTab === 'commodity') {
       loadCommodityData();
+    } else if (targetTab === 'lookup') {
+      openPassengerLookup();
     }
   });
 
   initKnowledge();
   initCommodity(appState);
+  initPassengerLookup();
 
   const loadingOverlay = document.getElementById('loading-overlay');
   if (loadingOverlay) loadingOverlay.classList.add('visible');

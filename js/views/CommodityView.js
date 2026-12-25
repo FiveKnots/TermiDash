@@ -624,11 +624,40 @@ const wireCommodityControls = () => {
   document.getElementById('comm-reload-btn')?.addEventListener('click', () => loadCommodityData(true));
 };
 
+let commodityFetchPromise = null;
+
+/**
+ * Shared loader so CommodityView and PassengerLookupView reuse the same
+ * parsed Commodity Live Database without downloading the CSV twice.
+ */
+export const ensureCommodityItems = async (force = false) => {
+  if (commState.loaded && !force) return commState.items;
+  if (commodityFetchPromise && !force) return commodityFetchPromise;
+
+  commodityFetchPromise = (async () => {
+    const rawRows = await fetchGoogleSheetsData(COMMODITY_SHEET_URL);
+    commState.items = parseCommodityRows(rawRows);
+    commState.loaded = true;
+    return commState.items;
+  })();
+
+  try {
+    return await commodityFetchPromise;
+  } finally {
+    commodityFetchPromise = null;
+  }
+};
+
 export const loadCommodityData = async (force = false) => {
   wireCommodityControls();
   if (commState.loading) return;
   if (commState.loaded && !force) {
-    renderCommodityDashboard();
+    setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
+    if (commState.filtered.length === 0 && commState.items.length > 0) {
+      applyCommodityPreset('2026');
+    } else {
+      renderCommodityDashboard();
+    }
     return;
   }
 
@@ -638,9 +667,7 @@ export const loadCommodityData = async (force = false) => {
   if (subEl) subEl.textContent = 'Mengunduh data CD & PIBK dari Google Sheets…';
 
   try {
-    const rawRows = await fetchGoogleSheetsData(COMMODITY_SHEET_URL);
-    commState.items = parseCommodityRows(rawRows);
-    commState.loaded = true;
+    await ensureCommodityItems(force);
     setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
     applyCommodityPreset('2026');
   } catch (err) {
