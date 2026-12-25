@@ -245,20 +245,55 @@ const populateYearFilter = (docs) => {
   sel.value = years.includes(prev) ? prev : 'ALL';
 };
 
+const setLookupLoadingControls = (loading) => {
+  const btn = document.getElementById('lookup-search-btn');
+  if (btn) {
+    btn.disabled = loading;
+    btn.textContent = loading ? 'Memuat…' : 'Cari Data';
+  }
+};
+
+const renderLoadingState = () => {
+  const listEl = document.getElementById('lookup-results-list');
+  const sumSec = document.getElementById('lookup-summary-section');
+  const pagEl = document.getElementById('lookup-pagination');
+  const cntEl = document.getElementById('lookup-result-count');
+  const expX = document.getElementById('lookup-export-xlsx');
+  const expC = document.getElementById('lookup-export-csv');
+  if (sumSec) sumSec.hidden = true;
+  if (pagEl) pagEl.innerHTML = '';
+  if (cntEl) cntEl.textContent = 'Memuat data dokumen penumpang…';
+  if (expX) expX.disabled = true;
+  if (expC) expC.disabled = true;
+  if (listEl) {
+    listEl.innerHTML = `
+      <div class="td-loading-panel td-loading-inline" role="status" aria-live="polite">
+        <div class="td-loading-spinner" aria-hidden="true"></div>
+        <p class="td-loading-title">Memuat TermiDash Commodity Live Database…</p>
+        <p class="td-loading-sub">Sedang menyiapkan indeks pencarian dokumen CD &amp; PIBK berdasarkan Nomor Paspor dan Nama Penumpang. Mohon tunggu beberapa detik.</p>
+        <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
+        <div class="td-skel-rows" aria-hidden="true">
+          <div class="td-skel-block td-skel-row"></div>
+          <div class="td-skel-block td-skel-row"></div>
+        </div>
+      </div>
+    `;
+  }
+};
+
 const ensureDocsLoaded = async () => {
   if (!isInternalUnlocked()) return [];
   if (lookupState.indexed) return lookupState.allDocs;
   if (lookupState.loading) return lookupState.allDocs;
 
   lookupState.loading = true;
-  setDbStatus('Memuat Commodity Live DB…', '');
-  renderInitialPrompt(
-    'Memuat TermiDash Commodity Live Database…',
-    'Mohon tunggu beberapa detik, data dokumen penumpang CD & PIBK sedang disiapkan.'
-  );
+  setDbStatus('Memuat Commodity Live DB…', 'is-loading');
+  setLookupLoadingControls(true);
+  renderLoadingState();
 
   try {
     const commItems = await ensureCommodityItems(false);
+    if (!isInternalUnlocked()) return [];
     lookupState.allDocs = buildPassengerDocuments(commItems);
     lookupState.indexed = true;
     populateYearFilter(lookupState.allDocs);
@@ -285,6 +320,7 @@ const ensureDocsLoaded = async () => {
     return [];
   } finally {
     lookupState.loading = false;
+    setLookupLoadingControls(false);
   }
 };
 

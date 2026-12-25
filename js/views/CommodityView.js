@@ -86,6 +86,27 @@ export const CommodityView = () => {
         </div>
       </section>
 
+      <!-- LOADING STATE (shown while fetching/parsing Commodity Live DB) -->
+      <section class="section-box td-loading-panel" id="comm-loading-state" role="status" aria-live="polite" hidden>
+        <div class="td-loading-spinner" aria-hidden="true"></div>
+        <p class="td-loading-title">Memuat Commodity Live Database…</p>
+        <p class="td-loading-sub">Sedang mengunduh dan memproses data komoditas &amp; penumpang CD/PIBK dari Google Sheets. Mohon tunggu sejenak.</p>
+        <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
+        <div class="td-skel-grid" aria-hidden="true">
+          <div class="td-skel-block td-skel-kpi"></div>
+          <div class="td-skel-block td-skel-kpi"></div>
+          <div class="td-skel-block td-skel-kpi"></div>
+          <div class="td-skel-block td-skel-kpi"></div>
+        </div>
+        <div class="td-skel-rows" aria-hidden="true">
+          <div class="td-skel-block td-skel-row"></div>
+          <div class="td-skel-block td-skel-row"></div>
+        </div>
+      </section>
+
+      <!-- DATA CONTENT (hidden while loading) -->
+      <div id="comm-data-content">
+
       <!-- KPI GRID -->
       <section class="kpi-grid" aria-label="KPI Komoditas">
         <div class="kpi-card primary">
@@ -192,6 +213,7 @@ export const CommodityView = () => {
         <div class="pagination" id="comm-item-pagination"></div>
       </section>
 
+      </div>
       </div>
     </div>
   `;
@@ -619,7 +641,27 @@ const exportCommodityFile = (fmt) => {
   window.XLSX.writeFile(wb, fname, { bookType: fmt });
 };
 
+const setCommodityLoadingUi = (loading) => {
+  const loader = document.getElementById('comm-loading-state');
+  const content = document.getElementById('comm-data-content');
+  if (loader) {
+    loader.hidden = !loading;
+    loader.style.display = loading ? '' : 'none';
+  }
+  if (content) {
+    content.hidden = loading;
+    content.style.display = loading ? 'none' : '';
+  }
+  ['comm-reload-btn', 'comm-apply-btn', 'comm-export-xlsx', 'comm-export-csv'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = loading;
+  });
+  const reloadBtn = document.getElementById('comm-reload-btn');
+  if (reloadBtn) reloadBtn.textContent = loading ? 'Memuat…' : 'Muat Ulang';
+};
+
 const clearCommodityDom = () => {
+  setCommodityLoadingUi(false);
   if (commState.chartHsBar) { commState.chartHsBar.destroy(); commState.chartHsBar = null; }
   if (commState.chartOriginDoughnut) { commState.chartOriginDoughnut.destroy(); commState.chartOriginDoughnut = null; }
   ['kpi-top-hs', 'kpi-top-port', 'kpi-avg-val', 'kpi-high-val'].forEach(id => {
@@ -732,6 +774,7 @@ export const loadCommodityData = async (force = false) => {
   applyCommodityGateUi(true);
   if (commState.loading) return;
   if (commState.loaded && !force) {
+    setCommodityLoadingUi(false);
     setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
     if (commState.filtered.length === 0 && commState.items.length > 0) {
       applyCommodityPreset('2026');
@@ -742,17 +785,20 @@ export const loadCommodityData = async (force = false) => {
   }
 
   commState.loading = true;
-  setCommBadge('Memuat Live Commodity…', '');
+  setCommBadge('Memuat Live Commodity…', 'is-loading');
+  setCommodityLoadingUi(true);
   const subEl = document.getElementById('kpi-top-hs-desc');
   if (subEl) subEl.textContent = 'Mengunduh data CD & PIBK dari Google Sheets…';
 
   try {
     await ensureCommodityItems(force);
     if (!isInternalUnlocked()) return;
+    setCommodityLoadingUi(false);
     setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
     applyCommodityPreset('2026');
   } catch (err) {
     console.error('Gagal memuat Commodity Live Database:', err);
+    setCommodityLoadingUi(false);
     setCommBadge('Gagal Memuat', 'err');
     const topHsEl = document.getElementById('kpi-top-hs');
     if (topHsEl) topHsEl.textContent = 'Data Error';

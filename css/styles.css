@@ -257,6 +257,15 @@ body {
 }
 
 .live-badge.err { color: #f87171; }
+.live-badge.is-loading { color: var(--accent); }
+.live-badge.is-loading::before {
+  width: 11px;
+  height: 11px;
+  background: transparent;
+  border: 2px solid var(--border-2);
+  border-top-color: var(--accent);
+  animation: tdSpin 0.75s linear infinite;
+}
 
 .last-updated {
   font-size: 11px;
@@ -1748,6 +1757,102 @@ input[type="date"].filter-input::-webkit-date-and-time-value {
   color: var(--text);
 }
 
+/* Inline data loading state (Commodity & Cari Penumpang) */
+.td-loading-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 36px 20px;
+}
+
+.td-loading-inline {
+  padding: 28px 16px;
+}
+
+.td-loading-spinner {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  border: 3px solid var(--surface-3);
+  border-top-color: var(--accent);
+  border-right-color: var(--navy);
+  animation: tdSpin 0.8s linear infinite;
+}
+
+.td-loading-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.td-loading-sub {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  max-width: 56ch;
+  line-height: 1.5;
+}
+
+.td-progress-track {
+  width: 100%;
+  max-width: 320px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.td-progress-bar {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transform-origin: left center;
+  animation: tdBarPulse 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes tdBarPulse {
+  0%   { transform: scaleX(0.18); opacity: 0.65; }
+  100% { transform: scaleX(0.92); opacity: 1; }
+}
+
+.td-skel-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.td-skel-rows {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.td-skel-block {
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+  animation: tdPulse 1.4s ease-in-out infinite;
+}
+
+.td-skel-kpi {
+  height: 82px;
+}
+
+.td-skel-row {
+  height: 56px;
+}
+
+@keyframes tdPulse {
+  0%, 100% { opacity: 0.45; }
+  50%      { opacity: 0.92; }
+}
+
 .btn:disabled,
 .filter-input:disabled {
   opacity: 0.5;
@@ -2294,9 +2399,12 @@ html, body {
   .repo-form { flex-direction: column; align-items: stretch; gap: 10px; }
   .repo-input-group { min-width: 0; width: 100%; }
 
-  /* Passenger Lookup mobile */
+  /* Passenger Lookup & inline loaders mobile */
   .lookup-gate-wrap { padding: 14px 0 24px; }
   .lookup-gate-card { padding: 20px 16px; }
+  .td-loading-panel { padding: 24px 14px; }
+  .td-skel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .td-skel-kpi { height: 68px; }
   .lookup-doc-top { padding: 12px; gap: 10px; }
   .lookup-doc-right { align-items: flex-start; text-align: left; }
   .lookup-doc-route { justify-content: flex-start; }
