@@ -166,6 +166,8 @@ function onOpen() {
     .addItem('Hapus Cron Harian', 'menuRemoveTriggers_')
     .addSeparator()
     .addItem('Atur Login Web API (Commodity & Cari Penumpang)...', 'menuSetApiCredentials_')
+    .addItem('Bangun Index Cepat API Sekarang', 'menuRebuildFastIndex_')
+    .addItem('Flush Audit Log ke Sheet', 'menuFlushAuditLogs_')
     .addItem('Putus Semua Sesi Web API', 'menuRevokeApiSessions_')
     .addToUi();
 }
@@ -486,6 +488,18 @@ function tdcRunSync_(opts) {
     writtenRows = freshRows.length;
 
     SpreadsheetApp.flush();
+
+    // Perbarui Drive Fast Index & flush buffered AUDIT_LOG agar API tetap cepat & segar
+    try {
+      if (writtenRows > 0 && typeof rebuildFastIndex === 'function') {
+        rebuildFastIndex();
+        notes.push('FastIndex rebuilt');
+      } else if (typeof tdApiFlushAuditLogs_ === 'function') {
+        tdApiFlushAuditLogs_();
+      }
+    } catch (idxErr) {
+      Logger.log('Peringatan rebuildFastIndex pasca-sync: ' + idxErr);
+    }
 
     var elapsed = Date.now() - startMs;
     if (warnings.length > 0) status = 'PARTIAL';

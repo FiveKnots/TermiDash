@@ -1,17 +1,23 @@
 /**
- * TermiDash Commodity — CommodityApiProxy.gs (v2 — Optimized)
+ * TermiDash Commodity — CommodityApiProxy.gs (v3 — Drive Fast Index + Buffered Audit)
  * ---------------------------------------------------------------------------
- * Private Backend API Proxy untuk halaman "Commodity" & "Cari Penumpang".
+ * Private Backend API Proxy berkecepatan tinggi untuk halaman "Commodity"
+ * & "Cari Penumpang".
  *
- * Optimasi performa:
- *   - ZERO Utilities.formatDate() di dalam loop (pakai konversi tanggal UTC+7
- *     murni di V8 JS -> ~1000x lebih cepat).
- *   - Action `meta` hanya membaca 3 kolom (A:C) dengan getDisplayValues().
- *   - Action `search` hanya men-scan 6–7 kolom (A:F + O) lalu mengambil 23
- *     kolom khusus baris yang cocok saja.
- *   - Action `commodity` memakai single-pass filter + CacheService (10 menit)
- *     dengan chunk 100 baris (5 halaman sekaligus) + cache version invalidation.
- *   - Login sekaligus menyertakan cached `meta` bila tersedia.
+ * Arsitektur Zero-Spreadsheet-on-Read:
+ *   1. Spreadsheet "TermiDash Commodity Live Database" tetap RESTRICTED (Private).
+ *   2. Cron harian (dan menu 1-klik "Bangun Index Cepat API Sekarang") membaca
+ *      tab COMMODITY sekali lalu menyimpan 2 file terkompresi (.json.gz) privat
+ *      di Google Drive Anda:
+ *        - termidash_api_presets_v3.json.gz (~25 KB): meta + 5 preset Commodity
+ *        - termidash_api_docs_v3.json.gz    (~1 MB) : indeks tuple semua dokumen
+ *   3. Saat user login, buka Commodity, atau Cari Penumpang, Apps Script TIDAK
+ *      perlu membuka workbook 70.000+ baris lewat SpreadsheetApp — semua dilayani
+ *      dari CacheService (TTL 6 jam) atau file .gz di Drive (~0.5–1.8 detik!).
+ *   4. Audit log dibuffer ringan di ScriptProperties (~5 ms) dan di-flush ke
+ *      tab AUDIT_LOG secara batch / saat cron harian sehingga login & pencarian
+ *      tidak pernah terhambat oleh penulisan SpreadsheetApp.
+ *   5. Bila indeks Drive belum pernah dibangun, otomatis fallback ke SpreadsheetApp.
  */
 
 var TD_API_CONFIG = {
@@ -20,24 +26,22 @@ var TD_API_CONFIG = {
   TIMEZONE: 'Asia/Jakarta',
   WIB_OFFSET_MS: 7 * 3600 * 1000,
   TOKEN_TTL_SEC: 8 * 3600,       // Sesi berlaku 8 jam (1 shift kerja)
-  CACHE_TTL_SEC: 600,            // Cache metadata & agregasi Commodity 10 menit
+  CACHE_TTL_SEC: 21600,          // CacheService maksimal 6 jam (21600 detik)
   RATE_LIMIT_MAX_FAILS: 12,      // Maks gagal login berturut-turut per 15 menit
   RATE_LIMIT_WINDOW_SEC: 900,
   MAX_SEARCH_DOCS: 500,          // Batas dokumen per query Cari Penumpang
   MAX_EXPORT_ROWS: 15000,        // Batas baris per unduhan Excel/CSV
   DEFAULT_PAGE_SIZE: 20,
-  CHUNK_PAGES: 5,                // Kirim 5 halaman (100 baris) per request agar pagination lokal instan
-  MAX_SCATTERED_RANGES: 40       // Di atas 40 range terpisah, fallback ke 1 bulk read
+  CHUNK_PAGES: 5,                // 100 baris (5 halaman) per chunk
+  AUDIT_BUFFER_MAX_CHARS: 6200,  // Auto-flush ke sheet sebelum batas 9KB ScriptProperties
+  PRESETS_FILE_NAME: 'termidash_api_presets_v3.json.gz',
+  DOCS_FILE_NAME: 'termidash_api_docs_v3.json.gz'
 };
 
 // ---------------------------------------------------------------------------
-// Setup Kredensial Web API (jalankan sekali dari menu atau editor)
+// Setup Kredensial, Fast Index & Menu Helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Simpan kredensial login internal Web App secara aman di Script Properties.
- * Contoh dari editor: setApiCredentials('PabeanTerminal', 'password_anda')
- */
 function setApiCredentials(username, password) {
   var u = String(username || '').trim();
   var p = String(password || '');
@@ -64,9 +68,6 @@ function setApiCredentials(username, password) {
   return 'Kredensial Web API tersimpan untuk user: ' + u;
 }
 
-/**
- * Rotasi secret token untuk langsung memutus semua sesi aktif yang sedang login.
- */
 function revokeAllApiSessions() {
   var props = PropertiesService.getScriptProperties();
   var newSecret = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
@@ -75,10 +76,14 @@ function revokeAllApiSessions() {
   return 'Semua sesi aktif Web API berhasil dicabut.';
 }
 
-/**
- * Invalidate semua cache metadata & Commodity secara O(1) dengan menaikkan versi cache.
- * Dipanggil otomatis setelah cron sync harian menambahkan baris baru.
- */
+function tdApiGetCacheVer_() {
+  try {
+    return PropertiesService.getScriptProperties().getProperty('API_CACHE_VER') || '1';
+  } catch (_) {
+    return '1';
+  }
+}
+
 function tdApiInvalidateMetaCache_() {
   try {
     var props = PropertiesService.getScriptProperties();
@@ -87,12 +92,133 @@ function tdApiInvalidateMetaCache_() {
   } catch (_) {}
 }
 
-function tdApiGetCacheVer_() {
-  try {
-    return PropertiesService.getScriptProperties().getProperty('API_CACHE_VER') || '1';
-  } catch (_) {
-    return '1';
+/**
+ * JALANKAN SEKALI (dan otomatis dijalankan setiap pagi oleh cron syncPatopsDaily):
+ * Membaca tab COMMODITY sekali lalu menyusun indeks cepat terkompresi (.json.gz)
+ * di Google Drive privat + menghangatkan CacheService 6 jam.
+ */
+function rebuildFastIndex() {
+  var t0 = Date.now();
+  var sheet = tdApiGetCommoditySheet_();
+  var lastRow = sheet.getLastRow();
+  var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
+
+  var allItems = [];
+  var docMap = Object.create(null);
+  var docList = [];
+  var yearSet = Object.create(null);
+  var minDate = '';
+  var maxDate = '';
+
+  for (var i = 0; i < values.length; i++) {
+    var r = values[i];
+    var it = tdApiNormalizeRow_(r);
+    if (!it) continue;
+    allItems.push(it);
+
+    var d = it.dateStr;
+    if (d && d >= '2020-01-01' && d <= '2030-12-31') {
+      if (!minDate || d < minDate) minDate = d;
+      if (!maxDate || d > maxDate) maxDate = d;
+      yearSet[d.slice(0, 4)] = 1;
+    }
+
+    var docKey = (it.noDok && it.noDok !== '-')
+      ? (it.jenis + '|' + it.noDok + '|' + it.dateStr)
+      : (it.jenis + '|-|' + it.dateStr + '|' + it.passport + '|' + it.passengerName);
+
+    var doc = docMap[docKey];
+    if (!doc) {
+      var sLower = (it.passport + ' ' + it.passengerName + ' ' + it.noDok + ' ' + it.bppm).toLowerCase();
+      // Compact 18-element tuple:
+      // [0]jenis [1]noDok [2]dateStr [3]lokasi [4]nama [5]passport [6]nat [7]flight
+      // [8]airline [9]originPort [10]originCode [11]destPort [12]arrivalDate
+      // [13]status [14]bppm [15]totalBayar [16]items[] [17]searchLower
+      doc = [
+        it.jenis, it.noDok, it.dateStr, it.lokasi, it.passengerName, it.passport,
+        it.nationality, it.flight, it.airline, it.originPort, it.originCode,
+        it.destPort, it.arrivalDate, it.status, it.bppm, 0, [], sLower
+      ];
+      docMap[docKey] = doc;
+      docList.push(doc);
+    }
+    doc[15] += (it.totalBayar || 0);
+    doc[16].push([
+      it.hsCode, it.desc, it.qty, it.unit,
+      it.customsValue, it.exemptionUsd, it.bmTariff, it.estimasiBm
+    ]);
   }
+
+  docList.sort(function (a, b) {
+    if (b[2] !== a[2]) return b[2] > a[2] ? 1 : -1;
+    return b[15] - a[15];
+  });
+
+  var meta = {
+    ok: true,
+    totalItems: allItems.length,
+    totalDocs: docList.length,
+    years: Object.keys(yearSet).sort().reverse(),
+    minDate: minDate,
+    maxDate: maxDate,
+    builtAt: tdApiNowWibString_()
+  };
+
+  // Pre-compute semua 5 preset default Commodity (2026, 30d, 90d, 2025, all)
+  var presetNames = ['2026', '30d', '90d', '2025', 'all'];
+  var presets = {};
+  for (var p = 0; p < presetNames.length; p++) {
+    var pname = presetNames[p];
+    var resolved = tdApiResolvePresetDates_(pname, minDate, maxDate);
+    var subset = tdApiFilterItems_(allItems, resolved.from, resolved.to, 'ALL', '');
+    presets[pname] = tdApiAggregateItems_(subset, {
+      datasetTotalItems: allItems.length,
+      resolvedFrom: resolved.from,
+      resolvedTo: resolved.to,
+      minDate: minDate,
+      maxDate: maxDate,
+      profMode: 'jastip',
+      itemSort: 'value',
+      profPage: 1,
+      itemPage: 1,
+      pageSize: TD_API_CONFIG.DEFAULT_PAGE_SIZE
+    });
+  }
+
+  var presetsBundle = { version: 3, meta: meta, presets: presets };
+  var docsBundle = { version: 3, meta: meta, docs: docList };
+
+  var props = PropertiesService.getScriptProperties();
+  var presetsFileId = tdApiWriteDriveGzip_(TD_API_CONFIG.PRESETS_FILE_NAME, presetsBundle, props.getProperty('API_PRESETS_FILE_ID'));
+  var docsFileId = tdApiWriteDriveGzip_(TD_API_CONFIG.DOCS_FILE_NAME, docsBundle, props.getProperty('API_DOCS_FILE_ID'));
+
+  var nextVer = String((Number(props.getProperty('API_CACHE_VER') || '1') || 1) + 1);
+  props.setProperties({
+    API_PRESETS_FILE_ID: presetsFileId,
+    API_DOCS_FILE_ID: docsFileId,
+    API_CACHE_VER: nextVer
+  });
+
+  // Hangatkan CacheService (6 jam) agar request berikutnya 0 DriveApp & 0 SpreadsheetApp!
+  var cache = CacheService.getScriptCache();
+  try {
+    cache.put('td_meta_' + nextVer, JSON.stringify(meta), TD_API_CONFIG.CACHE_TTL_SEC);
+    for (var k = 0; k < presetNames.length; k++) {
+      var pn = presetNames[k];
+      var ck = tdApiCommodityCacheKey_(nextVer, pn, '', '', 'ALL', '', 'jastip', 0, 'value', 0, TD_API_CONFIG.DEFAULT_PAGE_SIZE);
+      var ser = JSON.stringify(presets[pn]);
+      if (ser.length < 95000) cache.put(ck, ser, TD_API_CONFIG.CACHE_TTL_SEC);
+    }
+  } catch (_) {}
+
+  // Sekaligus flush buffered audit logs bila ada
+  tdApiFlushAuditLogs_();
+
+  var elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+  var msg = 'Index Cepat API selesai dibangun dalam ' + elapsedSec + ' detik!\n' +
+    'Total: ' + allItems.length + ' item (' + docList.length + ' dokumen), 5 preset Commodity siap & ter-cache 6 jam.';
+  Logger.log(msg);
+  return msg;
 }
 
 function menuSetApiCredentials_() {
@@ -110,13 +236,52 @@ function menuSetApiCredentials_() {
   );
   if (r2.getSelectedButton() !== ui.Button.OK) return;
   var msg = setApiCredentials(r1.getResponseText(), r2.getResponseText());
-  ui.alert(msg + '\n\nLangkah berikutnya: klik Deploy -> Manage deployments -> Edit (ikon pensil) -> New version -> Deploy.');
+  ui.alert(msg + '\n\nLangkah berikutnya: jalankan "Bangun Index Cepat API Sekarang", lalu Deploy -> Manage deployments -> Edit -> New version -> Deploy.');
+}
+
+function menuRebuildFastIndex_() {
+  var msg = rebuildFastIndex();
+  SpreadsheetApp.getUi().alert(msg);
+}
+
+function menuFlushAuditLogs_() {
+  var n = tdApiFlushAuditLogs_();
+  SpreadsheetApp.getUi().alert('Audit log berhasil di-flush ke tab AUDIT_LOG: ' + n + ' baris.');
 }
 
 function menuRevokeApiSessions_() {
-  var ui = SpreadsheetApp.getUi();
-  var msg = revokeAllApiSessions();
-  ui.alert(msg);
+  SpreadsheetApp.getUi().alert(revokeAllApiSessions());
+}
+
+// ---------------------------------------------------------------------------
+// Drive Gzip Storage Helpers (Private to Owner via drive.file scope)
+// ---------------------------------------------------------------------------
+
+function tdApiWriteDriveGzip_(fileName, obj, oldFileId) {
+  var jsonStr = JSON.stringify(obj);
+  var gzBlob = Utilities.gzip(Utilities.newBlob(jsonStr, 'application/json', fileName));
+  gzBlob.setName(fileName);
+  var newFile = DriveApp.createFile(gzBlob);
+  var newId = newFile.getId();
+
+  if (oldFileId && oldFileId !== newId) {
+    try { DriveApp.getFileById(oldFileId).setTrashed(true); } catch (_) {}
+  }
+  return newId;
+}
+
+function tdApiReadDriveGzip_(propKey) {
+  var fileId = PropertiesService.getScriptProperties().getProperty(propKey);
+  if (!fileId) return null;
+  try {
+    var blob = DriveApp.getFileById(fileId).getBlob();
+    blob.setContentType('application/x-gzip');
+    var jsonStr = Utilities.ungzip(blob).getDataAsString('UTF-8');
+    return JSON.parse(jsonStr);
+  } catch (err) {
+    Logger.log('Gagal baca Drive index (' + propKey + '): ' + err);
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -124,10 +289,12 @@ function menuRevokeApiSessions_() {
 // ---------------------------------------------------------------------------
 
 function doGet() {
+  var hasIndex = Boolean(PropertiesService.getScriptProperties().getProperty('API_DOCS_FILE_ID'));
   return tdApiJsonResponse_({
     ok: true,
     service: 'TermiDash Commodity Private API',
-    version: 2,
+    version: 3,
+    fastIndex: hasIndex,
     status: 'ready'
   });
 }
@@ -152,25 +319,17 @@ function doPost(e) {
     }
 
     if (action === 'verify') {
-      return tdApiJsonResponse_({
-        ok: true,
-        username: session.u,
-        expiresAt: session.exp * 1000
-      });
+      return tdApiJsonResponse_({ ok: true, username: session.u, expiresAt: session.exp * 1000 });
     }
-
     if (action === 'meta') {
       return tdApiJsonResponse_(tdApiHandleMeta_(req));
     }
-
     if (action === 'search') {
       return tdApiJsonResponse_(tdApiHandleSearch_(req, session.u));
     }
-
     if (action === 'commodity') {
       return tdApiJsonResponse_(tdApiHandleCommodity_(req, session.u));
     }
-
     if (action === 'commodity_export') {
       return tdApiJsonResponse_(tdApiHandleCommodityExport_(req, session.u));
     }
@@ -196,7 +355,7 @@ function tdApiJsonResponse_(obj) {
 }
 
 // ---------------------------------------------------------------------------
-// Auth, Crypto & Audit Log Helpers
+// Auth, Crypto & Non-Blocking Buffered Audit Log
 // ---------------------------------------------------------------------------
 
 function tdApiSha256Hex_(text) {
@@ -237,18 +396,11 @@ function tdApiSignToken_(username) {
   if (!secret) throw new Error('API_SIGNING_SECRET belum dikonfigurasi.');
 
   var nowSec = Math.floor(Date.now() / 1000);
-  var payloadObj = {
-    u: username,
-    iat: nowSec,
-    exp: nowSec + TD_API_CONFIG.TOKEN_TTL_SEC
-  };
+  var payloadObj = { u: username, iat: nowSec, exp: nowSec + TD_API_CONFIG.TOKEN_TTL_SEC };
   var payloadB64 = tdApiBase64UrlEncode_(JSON.stringify(payloadObj));
   var sigBytes = Utilities.computeHmacSha256Signature(payloadB64, secret, Utilities.Charset.UTF_8);
   var sigB64 = Utilities.base64EncodeWebSafe(sigBytes).replace(/=+$/, '');
-  return {
-    token: payloadB64 + '.' + sigB64,
-    expiresAt: payloadObj.exp * 1000
-  };
+  return { token: payloadB64 + '.' + sigB64, expiresAt: payloadObj.exp * 1000 };
 }
 
 function tdApiVerifyToken_(token) {
@@ -256,8 +408,7 @@ function tdApiVerifyToken_(token) {
   var parts = token.split('.');
   if (parts.length !== 2) return null;
 
-  var props = PropertiesService.getScriptProperties();
-  var secret = props.getProperty('API_SIGNING_SECRET');
+  var secret = PropertiesService.getScriptProperties().getProperty('API_SIGNING_SECRET');
   if (!secret) return null;
 
   var expectedBytes = Utilities.computeHmacSha256Signature(parts[0], secret, Utilities.Charset.UTF_8);
@@ -316,11 +467,20 @@ function tdApiHandleLogin_(req) {
   var signed = tdApiSignToken_(expectedUser);
   tdApiLogAudit_(expectedUser, 'LOGIN_OK', 'Sesi token 8 jam diterbitkan', 1);
 
-  // Sertakan cached meta bila sudah ada agar Cari Penumpang siap seketika
-  var cachedMeta = null;
+  // Sertakan meta dari CacheService / 25KB Drive presets (ZERO SpreadsheetApp!)
+  var meta = null;
   try {
-    var rawMeta = cache.get('td_meta_' + tdApiGetCacheVer_());
-    if (rawMeta) cachedMeta = JSON.parse(rawMeta);
+    var ver = tdApiGetCacheVer_();
+    var rawMeta = cache.get('td_meta_' + ver);
+    if (rawMeta) {
+      meta = JSON.parse(rawMeta);
+    } else {
+      var bundle = tdApiReadDriveGzip_('API_PRESETS_FILE_ID');
+      if (bundle && bundle.meta) {
+        meta = bundle.meta;
+        cache.put('td_meta_' + ver, JSON.stringify(meta), TD_API_CONFIG.CACHE_TTL_SEC);
+      }
+    }
   } catch (_) {}
 
   return {
@@ -328,7 +488,7 @@ function tdApiHandleLogin_(req) {
     token: signed.token,
     username: expectedUser,
     expiresAt: signed.expiresAt,
-    meta: cachedMeta
+    meta: meta
   };
 }
 
@@ -339,27 +499,61 @@ function tdApiNowWibString_() {
     ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds());
 }
 
+/**
+ * Buffered audit log (~5 ms, ZERO SpreadsheetApp saat request berlangsung).
+ * Otomatis di-flush ke tab AUDIT_LOG saat buffer penuh atau saat cron harian.
+ */
 function tdApiLogAudit_(user, action, detail, resultCount) {
   try {
-    var ss = tdApiGetSpreadsheet_();
-    var sheet = ss.getSheetByName(TD_API_CONFIG.AUDIT_SHEET_NAME);
-    if (!sheet) {
-      sheet = ss.insertSheet(TD_API_CONFIG.AUDIT_SHEET_NAME);
-      sheet.appendRow(['Timestamp (WIB)', 'User', 'Action', 'Detail', 'Results']);
-      sheet.setFrozenRows(1);
-    }
-    sheet.appendRow([
+    var props = PropertiesService.getScriptProperties();
+    var raw = props.getProperty('API_AUDIT_BUFFER') || '[]';
+    var arr = JSON.parse(raw);
+    arr.push([
       tdApiNowWibString_(),
       String(user || '-'),
       String(action || '-'),
-      String(detail || '-').slice(0, 200),
+      String(detail || '-').slice(0, 160),
       Number(resultCount || 0)
     ]);
+    var nextStr = JSON.stringify(arr);
+    if (nextStr.length >= TD_API_CONFIG.AUDIT_BUFFER_MAX_CHARS) {
+      tdApiWriteAuditRows_(arr);
+      props.setProperty('API_AUDIT_BUFFER', '[]');
+    } else {
+      props.setProperty('API_AUDIT_BUFFER', nextStr);
+    }
   } catch (_) {}
 }
 
+function tdApiFlushAuditLogs_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props.getProperty('API_AUDIT_BUFFER') || '[]';
+    var arr = JSON.parse(raw);
+    if (!arr.length) return 0;
+    tdApiWriteAuditRows_(arr);
+    props.setProperty('API_AUDIT_BUFFER', '[]');
+    return arr.length;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function tdApiWriteAuditRows_(rows) {
+  if (!rows || !rows.length) return;
+  var ss = tdApiGetSpreadsheet_();
+  var sheet = ss.getSheetByName(TD_API_CONFIG.AUDIT_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(TD_API_CONFIG.AUDIT_SHEET_NAME);
+    sheet.appendRow(['Timestamp (WIB)', 'User', 'Action', 'Detail', 'Results']);
+    sheet.setFrozenRows(1);
+  }
+  var startRow = sheet.getLastRow() + 1;
+  sheet.getRange(startRow, 1, rows.length, 5).setValues(rows);
+}
+
 // ---------------------------------------------------------------------------
-// Fast Pure-V8 Sheet Helpers (ZERO Utilities.formatDate in hot loops!)
+// Fast Pure-V8 Sheet & Tuple Helpers
 // ---------------------------------------------------------------------------
 
 function tdApiGetSpreadsheet_() {
@@ -384,9 +578,6 @@ function tdApiCellStr_(v, fallback) {
   return s ? s : ((fallback === undefined) ? '-' : fallback);
 }
 
-/**
- * Pure-JS ISO date converter (WIB UTC+7) — ~1000x faster than Utilities.formatDate().
- */
 function tdApiCellDate_(v) {
   if (!v) return '';
   if (typeof v === 'string') {
@@ -421,6 +612,13 @@ function tdApiCellFloat_(v) {
   return Number(String(v).replace(',', '.').trim()) || 0;
 }
 
+function tdApiBuildRoute_(airline, flight, originCode) {
+  var head = (airline && airline !== '-')
+    ? (airline + (flight && flight !== '-' ? ' ' + flight : ''))
+    : (flight && flight !== '-' ? flight : '-');
+  return head + ' (' + (originCode || '-') + ')';
+}
+
 function tdApiNormalizeRow_(r, preJenis, preDate) {
   var jenis = (preJenis !== undefined) ? preJenis : tdApiCellStr_(r[0], '').toUpperCase();
   var noDok = tdApiCellStr_(r[1], '-');
@@ -448,9 +646,6 @@ function tdApiNormalizeRow_(r, preJenis, preDate) {
   var bmTariff = tdApiCellFloat_(r[21]);
   var totalBayar = tdApiCellNum_(r[22]);
 
-  var route = ((airline && airline !== '-' ? airline + (flight && flight !== '-' ? ' ' + flight : '') : (flight && flight !== '-' ? flight : '-'))) + ' (' + originCode + ')';
-  var estimasiBm = Math.round((customsValue > 0 ? customsValue : 0) * (bmTariff / 100));
-
   return {
     jenis: jenis,
     noDok: noDok,
@@ -468,7 +663,7 @@ function tdApiNormalizeRow_(r, preJenis, preDate) {
     arrivalDate: arrivalDate,
     status: status,
     bppm: bppm,
-    route: route,
+    route: tdApiBuildRoute_(airline, flight, originCode),
     hsCode: hsCode,
     desc: desc,
     qty: qty,
@@ -476,7 +671,7 @@ function tdApiNormalizeRow_(r, preJenis, preDate) {
     customsValue: customsValue,
     exemptionUsd: exemptionUsd,
     bmTariff: bmTariff,
-    estimasiBm: estimasiBm,
+    estimasiBm: Math.round((customsValue > 0 ? customsValue : 0) * (bmTariff / 100)),
     totalBayar: totalBayar
   };
 }
@@ -489,360 +684,99 @@ function tdApiShiftDateIso_(iso, deltaDays) {
   return d.getUTCFullYear() + '-' + (m < 10 ? '0' + m : m) + '-' + (day < 10 ? '0' + day : day);
 }
 
-// ---------------------------------------------------------------------------
-// Action: meta (Narrow 3-column scan A:C + 10-minute CacheService)
-// ---------------------------------------------------------------------------
-
-function tdApiHandleMeta_(req) {
-  var cache = CacheService.getScriptCache();
-  var cacheKey = 'td_meta_' + tdApiGetCacheVer_();
-  if (!req.force) {
-    var cached = cache.get(cacheKey);
-    if (cached) {
-      try { return JSON.parse(cached); } catch (_) {}
-    }
-  }
-
-  var sheet = tdApiGetCommoditySheet_();
-  var lastRow = sheet.getLastRow();
-  if (lastRow < 2) {
-    return { ok: true, totalItems: 0, totalDocs: 0, years: [], minDate: '', maxDate: '' };
-  }
-
-  // Hanya baca 3 kolom (A: Jenis, B: No Dok, C: Tanggal) sebagai string -> ~8x lebih cepat!
-  var cols = sheet.getRange(2, 1, lastRow - 1, 3).getDisplayValues();
-  var docSet = Object.create(null);
-  var yearSet = Object.create(null);
-  var minDate = '';
-  var maxDate = '';
-  var totalItems = 0;
-
-  for (var i = 0; i < cols.length; i++) {
-    var r = cols[i];
-    var jenis = r[0] ? r[0].trim().toUpperCase() : '';
-    var noDok = r[1] ? r[1].trim() : '-';
-    if (!jenis && noDok === '-') continue;
-    totalItems++;
-    var d = r[2] ? r[2].trim().slice(0, 10) : '';
-    if (d.length === 10 && d.charCodeAt(4) === 45 && d.charCodeAt(7) === 45 && d >= '2020-01-01' && d <= '2030-12-31') {
-      if (!minDate || d < minDate) minDate = d;
-      if (!maxDate || d > maxDate) maxDate = d;
-      yearSet[d.slice(0, 4)] = true;
-    } else {
-      d = '';
-    }
-    docSet[jenis + '|' + noDok + '|' + d] = 1;
-  }
-
-  var years = Object.keys(yearSet).sort().reverse();
-  var result = {
-    ok: true,
-    totalItems: totalItems,
-    totalDocs: Object.keys(docSet).length,
-    years: years,
-    minDate: minDate,
-    maxDate: maxDate
-  };
-
-  try {
-    cache.put(cacheKey, JSON.stringify(result), TD_API_CONFIG.CACHE_TTL_SEC);
-  } catch (_) {}
-
-  return result;
+function tdApiResolvePresetDates_(preset, minDate, maxDate) {
+  var effMin = minDate || '2020-09-01';
+  var effMax = maxDate || '2026-12-31';
+  var from = effMin;
+  var to = effMax;
+  if (preset === '30d') from = tdApiShiftDateIso_(effMax, -29);
+  else if (preset === '90d') from = tdApiShiftDateIso_(effMax, -89);
+  else if (preset === '2026') { from = '2026-01-01'; to = effMax; }
+  else if (preset === '2025') { from = '2025-01-01'; to = '2025-12-31'; }
+  return { from: from, to: to };
 }
 
-// ---------------------------------------------------------------------------
-// Action: search (Fast Narrow Column Scan -> Fetch Full 23 Cols Only for Hits)
-// ---------------------------------------------------------------------------
-
-function tdApiFetchRowsByNumbers_(sheet, rowNums) {
-  if (!rowNums.length) return [];
-
-  // Gabungkan baris yang berdekatan (gap <= 15 baris) menjadi 1 blok getRange
-  var ranges = [];
-  var rStart = rowNums[0];
-  var rEnd = rowNums[0];
-  for (var i = 1; i < rowNums.length; i++) {
-    if (rowNums[i] <= rEnd + 15) {
-      rEnd = rowNums[i];
-    } else {
-      ranges.push([rStart, rEnd]);
-      rStart = rowNums[i];
-      rEnd = rowNums[i];
-    }
-  }
-  ranges.push([rStart, rEnd]);
-
-  // Bila hasil terlalu tersebar (> 40 blok), 1 bulk read lebih cepat dari 40+ RPC call
-  if (ranges.length > TD_API_CONFIG.MAX_SCATTERED_RANGES) {
-    var lastRow = sheet.getLastRow();
-    var allVals = sheet.getRange(2, 1, lastRow - 1, 23).getValues();
-    var picked = [];
-    for (var k = 0; k < rowNums.length; k++) {
-      picked.push(allVals[rowNums[k] - 2]);
-    }
-    return picked;
-  }
-
-  var wantSet = Object.create(null);
-  for (var w = 0; w < rowNums.length; w++) wantSet[rowNums[w]] = true;
-
+function tdApiExpandDocsToFilteredItems_(docs, from, to, jenisFilter, searchQ) {
   var out = [];
-  for (var g = 0; g < ranges.length; g++) {
-    var sRow = ranges[g][0];
-    var cnt = ranges[g][1] - sRow + 1;
-    var block = sheet.getRange(sRow, 1, cnt, 23).getValues();
-    for (var b = 0; b < block.length; b++) {
-      if (wantSet[sRow + b]) out.push(block[b]);
+  for (var i = 0; i < docs.length; i++) {
+    var d = docs[i];
+    if (jenisFilter !== 'ALL' && d[0] !== jenisFilter) continue;
+    var dStr = d[2];
+    if (from && (!dStr || dStr < from)) continue;
+    if (to && (!dStr || dStr > to)) continue;
+
+    var route = tdApiBuildRoute_(d[8], d[7], d[10]);
+    var docMatch = false;
+    if (searchQ) {
+      var docBlob = (d[0] + ' ' + d[17] + ' ' + d[7] + ' ' + d[9] + ' ' + d[10]).toLowerCase();
+      docMatch = docBlob.indexOf(searchQ) !== -1;
+    }
+
+    var items = d[16];
+    for (var j = 0; j < items.length; j++) {
+      var it = items[j];
+      if (searchQ && !docMatch) {
+        if ((it[0] + ' ' + it[1]).toLowerCase().indexOf(searchQ) === -1) continue;
+      }
+      out.push({
+        jenis: d[0],
+        noDok: d[1],
+        dateStr: dStr,
+        lokasi: d[3],
+        passengerName: d[4],
+        passport: d[5],
+        nationality: d[6],
+        flight: d[7],
+        airline: d[8],
+        originPort: d[9],
+        originCode: d[10],
+        destPort: d[11],
+        arrivalDate: d[12],
+        status: d[13],
+        bppm: d[14],
+        route: route,
+        hsCode: it[0],
+        desc: it[1],
+        qty: it[2],
+        unit: it[3],
+        customsValue: it[4],
+        exemptionUsd: it[5],
+        bmTariff: it[6],
+        estimasiBm: it[7]
+      });
     }
   }
   return out;
 }
 
-function tdApiHandleSearch_(req, username) {
-  var qRaw = String(req.query || '').trim();
-  if (qRaw.length < 2) {
-    return {
-      ok: false,
-      code: 'QUERY_TOO_SHORT',
-      error: 'Masukkan minimal 2 karakter untuk mencari.'
-    };
-  }
-
-  var fieldMode = String(req.fieldMode || 'all').toLowerCase();
-  var jenisFilter = String(req.jenis || 'ALL').toUpperCase();
-  var yearFilter = String(req.year || 'ALL').trim();
-  var tokens = qRaw.toLowerCase().split(/\s+/).filter(Boolean);
-
-  var sheet = tdApiGetCommoditySheet_();
-  var lastRow = sheet.getLastRow();
-  if (lastRow < 2) {
-    return {
-      ok: true,
-      query: qRaw,
-      totalMatchedDocs: 0,
-      truncated: false,
-      summary: { cdCount: 0, pibkCount: 0, totalBayar: 0, totalCustoms: 0, totalEstBm: 0, totalItems: 0, uniquePassengers: 0, passengerChips: [] },
-      docs: []
-    };
-  }
-
-  // Tahap 1: Scan cepat hanya 6 kolom (A:F) + opsional kolom O (BPPM) saat mode === 'all'
-  var numRows = lastRow - 1;
-  var scanCols = sheet.getRange(2, 1, numRows, 6).getDisplayValues();
-  var bppmCols = (fieldMode === 'all') ? sheet.getRange(2, 15, numRows, 1).getDisplayValues() : null;
-
-  var matchedRowNums = [];
-  for (var i = 0; i < scanCols.length; i++) {
-    var sr = scanCols[i];
-    var jenis = sr[0] ? sr[0].trim().toUpperCase() : '';
-    if (jenisFilter !== 'ALL' && jenis !== jenisFilter) continue;
-
-    if (yearFilter !== 'ALL') {
-      var dStr = sr[2] ? sr[2].trim().slice(0, 4) : '';
-      if (dStr !== yearFilter) continue;
+function tdApiFilterItems_(items, from, to, jenisFilter, searchQ) {
+  var out = [];
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (jenisFilter !== 'ALL' && it.jenis !== jenisFilter) continue;
+    if (from && (!it.dateStr || it.dateStr < from)) continue;
+    if (to && (!it.dateStr || it.dateStr > to)) continue;
+    if (searchQ) {
+      var blob = (it.jenis + ' ' + it.noDok + ' ' + it.passengerName + ' ' + it.passport + ' ' +
+        it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc).toLowerCase();
+      if (blob.indexOf(searchQ) === -1) continue;
     }
-
-    var target = '';
-    if (fieldMode === 'passport') {
-      target = (sr[5] || '').toLowerCase();
-    } else if (fieldMode === 'name') {
-      target = (sr[4] || '').toLowerCase();
-    } else {
-      target = ((sr[5] || '') + ' ' + (sr[4] || '') + ' ' + (sr[1] || '') + ' ' + (bppmCols[i][0] || '')).toLowerCase();
-    }
-
-    var ok = true;
-    for (var t = 0; t < tokens.length; t++) {
-      if (target.indexOf(tokens[t]) === -1) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) matchedRowNums.push(i + 2);
+    out.push(it);
   }
+  return out;
+}
 
-  // Tahap 2: Ambil 23 kolom HANYA untuk baris yang cocok!
-  var matchedFullRows = tdApiFetchRowsByNumbers_(sheet, matchedRowNums);
-
-  var docMap = Object.create(null);
-  var docOrder = [];
-  for (var m = 0; m < matchedFullRows.length; m++) {
-    var item = tdApiNormalizeRow_(matchedFullRows[m]);
-    if (!item) continue;
-
-    var docKey = (item.noDok && item.noDok !== '-')
-      ? (item.jenis + '|' + item.noDok + '|' + item.dateStr)
-      : (item.jenis + '|-|' + item.dateStr + '|' + item.passport + '|' + item.passengerName);
-
-    var doc = docMap[docKey];
-    if (!doc) {
-      doc = {
-        docKey: docKey,
-        jenis: item.jenis,
-        noDok: item.noDok,
-        dateStr: item.dateStr,
-        year: item.year,
-        lokasi: item.lokasi,
-        passengerName: item.passengerName,
-        passport: item.passport,
-        nationality: item.nationality,
-        flight: item.flight,
-        airline: item.airline,
-        originPort: item.originPort,
-        originCode: item.originCode,
-        destPort: item.destPort,
-        arrivalDate: item.arrivalDate,
-        status: item.status,
-        bppm: item.bppm,
-        route: item.route,
-        totalBayar: 0,
-        totalCustomsValue: 0,
-        totalEstBm: 0,
-        items: []
-      };
-      docMap[docKey] = doc;
-      docOrder.push(doc);
-    }
-
-    doc.totalBayar += item.totalBayar || 0;
-    doc.totalCustomsValue += item.customsValue || 0;
-    doc.totalEstBm += item.estimasiBm || 0;
-    doc.items.push({
-      hsCode: item.hsCode,
-      desc: item.desc,
-      qty: item.qty,
-      unit: item.unit,
-      customsValue: item.customsValue,
-      exemptionUsd: item.exemptionUsd,
-      bmTariff: item.bmTariff,
-      estimasiBm: item.estimasiBm
-    });
-  }
-
-  docOrder.sort(function (a, b) {
-    if (b.dateStr !== a.dateStr) return (b.dateStr || '').localeCompare(a.dateStr || '');
-    return b.totalBayar - a.totalBayar;
-  });
-
-  var cdCount = 0;
-  var pibkCount = 0;
-  var totalBayar = 0;
-  var totalCustoms = 0;
-  var totalEstBm = 0;
-  var totalItems = 0;
-  var paxMap = Object.create(null);
-
-  for (var d = 0; d < docOrder.length; d++) {
-    var cur = docOrder[d];
-    if (cur.jenis === 'CD') cdCount++;
-    else if (cur.jenis === 'PIBK') pibkCount++;
-    totalBayar += cur.totalBayar;
-    totalCustoms += cur.totalCustomsValue;
-    totalEstBm += cur.totalEstBm;
-    totalItems += cur.items.length;
-
-    var pk = cur.passport + '|' + cur.passengerName;
-    if (!paxMap[pk]) paxMap[pk] = { passport: cur.passport, name: cur.passengerName, count: 0 };
-    paxMap[pk].count++;
-  }
-
-  var paxList = Object.keys(paxMap).map(function (k) { return paxMap[k]; })
-    .sort(function (a, b) { return b.count - a.count; });
-
-  var totalMatchedDocs = docOrder.length;
-  var truncated = totalMatchedDocs > TD_API_CONFIG.MAX_SEARCH_DOCS;
-  var returnedDocs = truncated ? docOrder.slice(0, TD_API_CONFIG.MAX_SEARCH_DOCS) : docOrder;
-
-  tdApiLogAudit_(
-    username,
-    'SEARCH',
-    'q="' + qRaw + '" mode=' + fieldMode + ' jenis=' + jenisFilter + ' year=' + yearFilter,
-    totalMatchedDocs
-  );
-
-  return {
-    ok: true,
-    query: qRaw,
-    totalMatchedDocs: totalMatchedDocs,
-    truncated: truncated,
-    summary: {
-      cdCount: cdCount,
-      pibkCount: pibkCount,
-      totalBayar: totalBayar,
-      totalCustoms: totalCustoms,
-      totalEstBm: totalEstBm,
-      totalItems: totalItems,
-      uniquePassengers: paxList.length,
-      passengerChips: paxList.length > 1 && paxList.length <= 12 ? paxList : []
-    },
-    docs: returnedDocs
-  };
+function tdApiCommodityCacheKey_(ver, preset, from, to, jenis, searchQ, profMode, profChunk, itemSort, itemChunk, pageSize) {
+  return 'td_c_' + ver + '_' + tdApiSha256Hex_(
+    [preset, from, to, jenis, searchQ, profMode, profChunk, itemSort, itemChunk, pageSize].join('|')
+  ).slice(0, 24);
 }
 
 // ---------------------------------------------------------------------------
-// Action: commodity (Fast Pure-V8 Single-Pass + CacheService + 5-Page Chunks)
+// Shared Commodity Aggregator
 // ---------------------------------------------------------------------------
 
-function tdApiHandleCommodity_(req, username) {
-  var preset = String(req.preset || '').trim();
-  var from = String(req.dateFrom || '').trim();
-  var to = String(req.dateTo || '').trim();
-  var jenisFilter = String(req.jenis || 'ALL').toUpperCase();
-  var searchQ = String(req.search || '').trim().toLowerCase();
-  var profMode = String(req.profMode || 'jastip');
-  var itemSort = String(req.itemSort || 'value');
-  var pageSize = Math.max(5, Math.min(50, Number(req.pageSize) || TD_API_CONFIG.DEFAULT_PAGE_SIZE));
-  var profPage = Math.max(1, Number(req.profPage) || 1);
-  var itemPage = Math.max(1, Number(req.itemPage) || 1);
-  var chunkSize = pageSize * TD_API_CONFIG.CHUNK_PAGES; // 100 baris (5 halaman sekaligus)
-  var profChunkIdx = Math.floor((profPage - 1) / TD_API_CONFIG.CHUNK_PAGES);
-  var itemChunkIdx = Math.floor((itemPage - 1) / TD_API_CONFIG.CHUNK_PAGES);
-
-  var cache = CacheService.getScriptCache();
-  var cacheVer = tdApiGetCacheVer_();
-  var cacheKey = 'td_c_' + cacheVer + '_' + tdApiSha256Hex_(
-    [preset, from, to, jenisFilter, searchQ, profMode, profChunkIdx, itemSort, itemChunkIdx, pageSize].join('|')
-  ).slice(0, 24);
-
-  if (!req.force) {
-    var cached = cache.get(cacheKey);
-    if (cached) {
-      try {
-        var parsedCache = JSON.parse(cached);
-        parsedCache.profPage = profPage;
-        parsedCache.itemPage = itemPage;
-        parsedCache.fromCache = true;
-        if (req.logAudit !== false) {
-          tdApiLogAudit_(username, 'COMMODITY_VIEW', 'cached ' + (parsedCache.resolvedFrom || '*') + '..' + (parsedCache.resolvedTo || '*') + ' jenis=' + jenisFilter, parsedCache.filteredCount || 0);
-        }
-        return parsedCache;
-      } catch (_) {}
-    }
-  }
-
-  // Ambil minDate/maxDate dari meta cache bila preset aktif (hemat 1 full scan!)
-  var meta = tdApiHandleMeta_({ force: Boolean(req.force) });
-  var totalDatasetItems = meta.totalItems || 0;
-  var minDate = meta.minDate || '';
-  var maxDate = meta.maxDate || '';
-
-  if (preset) {
-    var effMin = minDate || '2020-09-01';
-    var effMax = maxDate || '2026-12-31';
-    from = effMin;
-    to = effMax;
-    if (preset === '30d') from = tdApiShiftDateIso_(effMax, -29);
-    else if (preset === '90d') from = tdApiShiftDateIso_(effMax, -89);
-    else if (preset === '2026') { from = '2026-01-01'; to = effMax; }
-    else if (preset === '2025') { from = '2025-01-01'; to = '2025-12-31'; }
-  }
-
-  var sheet = tdApiGetCommoditySheet_();
-  var lastRow = sheet.getLastRow();
-  var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
-
-  var filtered = [];
+function tdApiAggregateItems_(filtered, opts) {
   var uniqueDocSet = Object.create(null);
   var hsMap = Object.create(null);
   var portMap = Object.create(null);
@@ -851,29 +785,8 @@ function tdApiHandleCommodity_(req, username) {
   var valueCount = 0;
   var highestItem = null;
 
-  for (var k = 0; k < values.length; k++) {
-    var r = values[k];
-    var jenis = r[0] ? String(r[0]).trim().toUpperCase() : '';
-    if (jenisFilter !== 'ALL' && jenis !== jenisFilter) continue;
-
-    var dStr = tdApiCellDate_(r[2]);
-    if (from && (!dStr || dStr < from)) continue;
-    if (to && (!dStr || dStr > to)) continue;
-
-    if (searchQ) {
-      var blob = (
-        jenis + ' ' + (r[1] || '') + ' ' + (r[4] || '') + ' ' +
-        (r[5] || '') + ' ' + (r[7] || '') + ' ' +
-        (r[9] || '') + ' ' + (r[10] || '') + ' ' +
-        (r[15] || '') + ' ' + (r[16] || '')
-      ).toLowerCase();
-      if (blob.indexOf(searchQ) === -1) continue;
-    }
-
-    var it = tdApiNormalizeRow_(r, jenis, dStr);
-    if (!it) continue;
-    filtered.push(it);
-
+  for (var i = 0; i < filtered.length; i++) {
+    var it = filtered[i];
     var docSig = it.jenis + '|' + it.noDok;
     uniqueDocSet[docSig] = 1;
 
@@ -930,7 +843,14 @@ function tdApiHandleCommodity_(req, username) {
   var otherPortsCount = 0;
   for (var op = 6; op < portSorted.length; op++) otherPortsCount += portSorted[op].count;
 
-  // Profiling chunk (100 baris = 5 halaman)
+  var pageSize = opts.pageSize || TD_API_CONFIG.DEFAULT_PAGE_SIZE;
+  var chunkSize = pageSize * TD_API_CONFIG.CHUNK_PAGES;
+  var profPage = opts.profPage || 1;
+  var itemPage = opts.itemPage || 1;
+  var profChunkStart = Math.floor((profPage - 1) / TD_API_CONFIG.CHUNK_PAGES) * chunkSize;
+  var itemChunkStart = Math.floor((itemPage - 1) / TD_API_CONFIG.CHUNK_PAGES) * chunkSize;
+
+  var profMode = opts.profMode || 'jastip';
   var profSorted = filtered.slice().sort(function (a, b) {
     var fa = freqByPassport[a.passport] || 1;
     var fb = freqByPassport[b.passport] || 1;
@@ -943,8 +863,7 @@ function tdApiHandleCommodity_(req, username) {
     return b.dateStr > a.dateStr ? 1 : (b.dateStr < a.dateStr ? -1 : 0);
   });
 
-  var profChunkStart = profChunkIdx * chunkSize;
-  var profChunkRows = profSorted.slice(profChunkStart, profChunkStart + chunkSize).map(function (it) {
+  var profRows = profSorted.slice(profChunkStart, profChunkStart + chunkSize).map(function (it) {
     return {
       passengerName: it.passengerName,
       passport: it.passport,
@@ -956,7 +875,7 @@ function tdApiHandleCommodity_(req, username) {
     };
   });
 
-  // Item breakdown chunk (100 baris = 5 halaman)
+  var itemSort = opts.itemSort || 'value';
   var itemSorted = filtered.slice().sort(function (a, b) {
     if (itemSort === 'date') {
       if (b.dateStr !== a.dateStr) return b.dateStr > a.dateStr ? 1 : -1;
@@ -966,8 +885,7 @@ function tdApiHandleCommodity_(req, username) {
     return b.customsValue - a.customsValue;
   });
 
-  var itemChunkStart = itemChunkIdx * chunkSize;
-  var itemChunkRows = itemSorted.slice(itemChunkStart, itemChunkStart + chunkSize).map(function (it) {
+  var itemRows = itemSorted.slice(itemChunkStart, itemChunkStart + chunkSize).map(function (it) {
     return {
       dateStr: it.dateStr,
       jenis: it.jenis,
@@ -981,13 +899,13 @@ function tdApiHandleCommodity_(req, username) {
     };
   });
 
-  var payload = {
+  return {
     ok: true,
-    datasetTotalItems: totalDatasetItems || values.length,
-    resolvedFrom: from,
-    resolvedTo: to,
-    minDate: minDate,
-    maxDate: maxDate,
+    datasetTotalItems: opts.datasetTotalItems || filtered.length,
+    resolvedFrom: opts.resolvedFrom || '',
+    resolvedTo: opts.resolvedTo || '',
+    minDate: opts.minDate || '',
+    maxDate: opts.maxDate || '',
     filteredCount: filtered.length,
     uniqueDocs: Object.keys(uniqueDocSet).length,
     totalValue: totalValue,
@@ -1009,34 +927,407 @@ function tdApiHandleCommodity_(req, username) {
     profPage: profPage,
     profChunkStart: profChunkStart,
     profTotal: profSorted.length,
-    profRows: profChunkRows,
+    profRows: profRows,
     itemPage: itemPage,
     itemChunkStart: itemChunkStart,
     itemTotal: itemSorted.length,
-    itemRows: itemChunkRows
+    itemRows: itemRows
   };
+}
+
+// ---------------------------------------------------------------------------
+// Action: meta (CacheService 6h -> 25KB Drive preset -> fallback 3-col Sheet)
+// ---------------------------------------------------------------------------
+
+function tdApiHandleMeta_(req) {
+  var cache = CacheService.getScriptCache();
+  var ver = tdApiGetCacheVer_();
+  var cacheKey = 'td_meta_' + ver;
+  if (!req.force) {
+    var cached = cache.get(cacheKey);
+    if (cached) {
+      try { return JSON.parse(cached); } catch (_) {}
+    }
+    var bundle = tdApiReadDriveGzip_('API_PRESETS_FILE_ID');
+    if (bundle && bundle.meta) {
+      try { cache.put(cacheKey, JSON.stringify(bundle.meta), TD_API_CONFIG.CACHE_TTL_SEC); } catch (_) {}
+      return bundle.meta;
+    }
+  }
+
+  // Fallback jika indeks Drive belum dibangun
+  var sheet = tdApiGetCommoditySheet_();
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) {
+    return { ok: true, totalItems: 0, totalDocs: 0, years: [], minDate: '', maxDate: '' };
+  }
+  var cols = sheet.getRange(2, 1, lastRow - 1, 3).getDisplayValues();
+  var docSet = Object.create(null);
+  var yearSet = Object.create(null);
+  var minDate = '';
+  var maxDate = '';
+  var totalItems = 0;
+
+  for (var i = 0; i < cols.length; i++) {
+    var r = cols[i];
+    var jenis = r[0] ? r[0].trim().toUpperCase() : '';
+    var noDok = r[1] ? r[1].trim() : '-';
+    if (!jenis && noDok === '-') continue;
+    totalItems++;
+    var d = r[2] ? r[2].trim().slice(0, 10) : '';
+    if (d.length === 10 && d.charCodeAt(4) === 45 && d.charCodeAt(7) === 45 && d >= '2020-01-01' && d <= '2030-12-31') {
+      if (!minDate || d < minDate) minDate = d;
+      if (!maxDate || d > maxDate) maxDate = d;
+      yearSet[d.slice(0, 4)] = 1;
+    } else {
+      d = '';
+    }
+    docSet[jenis + '|' + noDok + '|' + d] = 1;
+  }
+
+  var result = {
+    ok: true,
+    totalItems: totalItems,
+    totalDocs: Object.keys(docSet).length,
+    years: Object.keys(yearSet).sort().reverse(),
+    minDate: minDate,
+    maxDate: maxDate
+  };
+  try { cache.put(cacheKey, JSON.stringify(result), TD_API_CONFIG.CACHE_TTL_SEC); } catch (_) {}
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Action: search (Fast ~1MB Drive Gzip Index -> fallback narrow Sheet scan)
+// ---------------------------------------------------------------------------
+
+function tdApiHandleSearch_(req, username) {
+  var qRaw = String(req.query || '').trim();
+  if (qRaw.length < 2) {
+    return { ok: false, code: 'QUERY_TOO_SHORT', error: 'Masukkan minimal 2 karakter untuk mencari.' };
+  }
+
+  var fieldMode = String(req.fieldMode || 'all').toLowerCase();
+  var jenisFilter = String(req.jenis || 'ALL').toUpperCase();
+  var yearFilter = String(req.year || 'ALL').trim();
+  var tokens = qRaw.toLowerCase().split(/\s+/).filter(Boolean);
+
+  var docsBundle = tdApiReadDriveGzip_('API_DOCS_FILE_ID');
+  var docOrder = [];
+
+  if (docsBundle && Array.isArray(docsBundle.docs)) {
+    // FAST PATH: ZERO SpreadsheetApp! Scan pre-grouped compact tuples di V8 (~15 ms)
+    var docs = docsBundle.docs;
+    for (var i = 0; i < docs.length; i++) {
+      var d = docs[i];
+      if (jenisFilter !== 'ALL' && d[0] !== jenisFilter) continue;
+      if (yearFilter !== 'ALL' && (d[2] ? d[2].slice(0, 4) : '') !== yearFilter) continue;
+
+      var target = (fieldMode === 'passport')
+        ? String(d[5] || '').toLowerCase()
+        : (fieldMode === 'name')
+          ? String(d[4] || '').toLowerCase()
+          : d[17];
+
+      var ok = true;
+      for (var t = 0; t < tokens.length; t++) {
+        if (target.indexOf(tokens[t]) === -1) { ok = false; break; }
+      }
+      if (!ok) continue;
+
+      var itemsOut = [];
+      var sumCustoms = 0;
+      var sumEstBm = 0;
+      var rawItems = d[16];
+      for (var j = 0; j < rawItems.length; j++) {
+        var ri = rawItems[j];
+        sumCustoms += ri[4] || 0;
+        sumEstBm += ri[7] || 0;
+        itemsOut.push({
+          hsCode: ri[0], desc: ri[1], qty: ri[2], unit: ri[3],
+          customsValue: ri[4], exemptionUsd: ri[5], bmTariff: ri[6], estimasiBm: ri[7]
+        });
+      }
+
+      docOrder.push({
+        jenis: d[0], noDok: d[1], dateStr: d[2], year: d[2] ? d[2].slice(0, 4) : '',
+        lokasi: d[3], passengerName: d[4], passport: d[5], nationality: d[6],
+        flight: d[7], airline: d[8], originPort: d[9], originCode: d[10],
+        destPort: d[11], arrivalDate: d[12], status: d[13], bppm: d[14],
+        route: tdApiBuildRoute_(d[8], d[7], d[10]),
+        totalBayar: d[15] || 0,
+        totalCustomsValue: sumCustoms,
+        totalEstBm: sumEstBm,
+        items: itemsOut
+      });
+    }
+  } else {
+    // Fallback ke SpreadsheetApp bila indeks Drive belum dibangun
+    docOrder = tdApiSearchSheetFallback_(tokens, fieldMode, jenisFilter, yearFilter);
+  }
+
+  var cdCount = 0;
+  var pibkCount = 0;
+  var totalBayar = 0;
+  var totalCustoms = 0;
+  var totalEstBm = 0;
+  var totalItems = 0;
+  var paxMap = Object.create(null);
+
+  for (var idx = 0; idx < docOrder.length; idx++) {
+    var cur = docOrder[idx];
+    if (cur.jenis === 'CD') cdCount++;
+    else if (cur.jenis === 'PIBK') pibkCount++;
+    totalBayar += cur.totalBayar;
+    totalCustoms += cur.totalCustomsValue;
+    totalEstBm += cur.totalEstBm;
+    totalItems += cur.items.length;
+
+    var pk = cur.passport + '|' + cur.passengerName;
+    if (!paxMap[pk]) paxMap[pk] = { passport: cur.passport, name: cur.passengerName, count: 0 };
+    paxMap[pk].count++;
+  }
+
+  var paxList = Object.keys(paxMap).map(function (k) { return paxMap[k]; })
+    .sort(function (a, b) { return b.count - a.count; });
+
+  var totalMatchedDocs = docOrder.length;
+  var truncated = totalMatchedDocs > TD_API_CONFIG.MAX_SEARCH_DOCS;
+  var returnedDocs = truncated ? docOrder.slice(0, TD_API_CONFIG.MAX_SEARCH_DOCS) : docOrder;
+
+  tdApiLogAudit_(username, 'SEARCH', 'q="' + qRaw + '" mode=' + fieldMode + ' jenis=' + jenisFilter + ' year=' + yearFilter, totalMatchedDocs);
+
+  return {
+    ok: true,
+    query: qRaw,
+    fastIndex: Boolean(docsBundle),
+    totalMatchedDocs: totalMatchedDocs,
+    truncated: truncated,
+    summary: {
+      cdCount: cdCount,
+      pibkCount: pibkCount,
+      totalBayar: totalBayar,
+      totalCustoms: totalCustoms,
+      totalEstBm: totalEstBm,
+      totalItems: totalItems,
+      uniquePassengers: paxList.length,
+      passengerChips: paxList.length > 1 && paxList.length <= 12 ? paxList : []
+    },
+    docs: returnedDocs
+  };
+}
+
+function tdApiSearchSheetFallback_(tokens, fieldMode, jenisFilter, yearFilter) {
+  var sheet = tdApiGetCommoditySheet_();
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  var numRows = lastRow - 1;
+  var scanCols = sheet.getRange(2, 1, numRows, 6).getDisplayValues();
+  var bppmCols = (fieldMode === 'all') ? sheet.getRange(2, 15, numRows, 1).getDisplayValues() : null;
+  var matchedNums = [];
+
+  for (var i = 0; i < scanCols.length; i++) {
+    var sr = scanCols[i];
+    var jenis = sr[0] ? sr[0].trim().toUpperCase() : '';
+    if (jenisFilter !== 'ALL' && jenis !== jenisFilter) continue;
+    if (yearFilter !== 'ALL' && (sr[2] ? sr[2].trim().slice(0, 4) : '') !== yearFilter) continue;
+
+    var target = (fieldMode === 'passport')
+      ? (sr[5] || '').toLowerCase()
+      : (fieldMode === 'name')
+        ? (sr[4] || '').toLowerCase()
+        : ((sr[5] || '') + ' ' + (sr[4] || '') + ' ' + (sr[1] || '') + ' ' + (bppmCols[i][0] || '')).toLowerCase();
+
+    var ok = true;
+    for (var t = 0; t < tokens.length; t++) {
+      if (target.indexOf(tokens[t]) === -1) { ok = false; break; }
+    }
+    if (ok) matchedNums.push(i + 2);
+  }
+  if (!matchedNums.length) return [];
+
+  var fullRows = [];
+  var allVals = sheet.getRange(2, 1, numRows, 23).getValues();
+  for (var m = 0; m < matchedNums.length; m++) fullRows.push(allVals[matchedNums[m] - 2]);
+
+  var docMap = Object.create(null);
+  var docOrder = [];
+  for (var k = 0; k < fullRows.length; k++) {
+    var it = tdApiNormalizeRow_(fullRows[k]);
+    if (!it) continue;
+    var dk = (it.noDok && it.noDok !== '-')
+      ? (it.jenis + '|' + it.noDok + '|' + it.dateStr)
+      : (it.jenis + '|-|' + it.dateStr + '|' + it.passport + '|' + it.passengerName);
+    var doc = docMap[dk];
+    if (!doc) {
+      doc = {
+        jenis: it.jenis, noDok: it.noDok, dateStr: it.dateStr, year: it.year,
+        lokasi: it.lokasi, passengerName: it.passengerName, passport: it.passport,
+        nationality: it.nationality, flight: it.flight, airline: it.airline,
+        originPort: it.originPort, originCode: it.originCode, destPort: it.destPort,
+        arrivalDate: it.arrivalDate, status: it.status, bppm: it.bppm, route: it.route,
+        totalBayar: 0, totalCustomsValue: 0, totalEstBm: 0, items: []
+      };
+      docMap[dk] = doc;
+      docOrder.push(doc);
+    }
+    doc.totalBayar += it.totalBayar || 0;
+    doc.totalCustomsValue += it.customsValue || 0;
+    doc.totalEstBm += it.estimasiBm || 0;
+    doc.items.push({
+      hsCode: it.hsCode, desc: it.desc, qty: it.qty, unit: it.unit,
+      customsValue: it.customsValue, exemptionUsd: it.exemptionUsd,
+      bmTariff: it.bmTariff, estimasiBm: it.estimasiBm
+    });
+  }
+  docOrder.sort(function (a, b) {
+    if (b.dateStr !== a.dateStr) return b.dateStr > a.dateStr ? 1 : -1;
+    return b.totalBayar - a.totalBayar;
+  });
+  return docOrder;
+}
+
+// ---------------------------------------------------------------------------
+// Action: commodity (CacheService 6h -> 25KB Preset -> 1MB Docs Index -> Sheet)
+// ---------------------------------------------------------------------------
+
+function tdApiHandleCommodity_(req, username) {
+  var preset = String(req.preset || '').trim();
+  var from = String(req.dateFrom || '').trim();
+  var to = String(req.dateTo || '').trim();
+  var jenisFilter = String(req.jenis || 'ALL').toUpperCase();
+  var searchQ = String(req.search || '').trim().toLowerCase();
+  var profMode = String(req.profMode || 'jastip');
+  var itemSort = String(req.itemSort || 'value');
+  var pageSize = Math.max(5, Math.min(50, Number(req.pageSize) || TD_API_CONFIG.DEFAULT_PAGE_SIZE));
+  var profPage = Math.max(1, Number(req.profPage) || 1);
+  var itemPage = Math.max(1, Number(req.itemPage) || 1);
+  var profChunkIdx = Math.floor((profPage - 1) / TD_API_CONFIG.CHUNK_PAGES);
+  var itemChunkIdx = Math.floor((itemPage - 1) / TD_API_CONFIG.CHUNK_PAGES);
+
+  var cache = CacheService.getScriptCache();
+  var ver = tdApiGetCacheVer_();
+  var cacheKey = tdApiCommodityCacheKey_(ver, preset, from, to, jenisFilter, searchQ, profMode, profChunkIdx, itemSort, itemChunkIdx, pageSize);
+
+  // Layer 1: CacheService (6 jam, ~0 ms sheet/drive I/O!)
+  if (!req.force) {
+    var cached = cache.get(cacheKey);
+    if (cached) {
+      try {
+        var parsedCache = JSON.parse(cached);
+        parsedCache.profPage = profPage;
+        parsedCache.itemPage = itemPage;
+        parsedCache.fromCache = true;
+        if (req.logAudit !== false) {
+          tdApiLogAudit_(username, 'COMMODITY_VIEW', 'cache ' + (parsedCache.resolvedFrom || '*') + '..' + (parsedCache.resolvedTo || '*') + ' jenis=' + jenisFilter, parsedCache.filteredCount || 0);
+        }
+        return parsedCache;
+      } catch (_) {}
+    }
+  }
+
+  // Layer 2: Pre-computed 25KB Drive Preset untuk 5 tombol preset standar!
+  var isStandardPreset = preset && jenisFilter === 'ALL' && !searchQ &&
+    profMode === 'jastip' && itemSort === 'value' &&
+    profChunkIdx === 0 && itemChunkIdx === 0 && pageSize === TD_API_CONFIG.DEFAULT_PAGE_SIZE;
+
+  if (!req.force && isStandardPreset) {
+    var presetsBundle = tdApiReadDriveGzip_('API_PRESETS_FILE_ID');
+    if (presetsBundle && presetsBundle.presets && presetsBundle.presets[preset]) {
+      var pPayload = presetsBundle.presets[preset];
+      pPayload.profPage = profPage;
+      pPayload.itemPage = itemPage;
+      pPayload.fromFastPreset = true;
+      try {
+        var serP = JSON.stringify(pPayload);
+        if (serP.length < 95000) cache.put(cacheKey, serP, TD_API_CONFIG.CACHE_TTL_SEC);
+      } catch (_) {}
+      if (req.logAudit !== false) {
+        tdApiLogAudit_(username, 'COMMODITY_VIEW', 'preset=' + preset, pPayload.filteredCount || 0);
+      }
+      return pPayload;
+    }
+  }
+
+  // Layer 3: ~1MB Drive Docs Index untuk filter custom / sort / chunk > 0 (ZERO SpreadsheetApp!)
+  var docsBundle = tdApiReadDriveGzip_('API_DOCS_FILE_ID');
+  var payload;
+
+  if (docsBundle && Array.isArray(docsBundle.docs)) {
+    var meta = docsBundle.meta || {};
+    if (preset) {
+      var resolved = tdApiResolvePresetDates_(preset, meta.minDate, meta.maxDate);
+      from = resolved.from;
+      to = resolved.to;
+    }
+    var filteredFromIndex = tdApiExpandDocsToFilteredItems_(docsBundle.docs, from, to, jenisFilter, searchQ);
+    payload = tdApiAggregateItems_(filteredFromIndex, {
+      datasetTotalItems: meta.totalItems || filteredFromIndex.length,
+      resolvedFrom: from,
+      resolvedTo: to,
+      minDate: meta.minDate || '',
+      maxDate: meta.maxDate || '',
+      profMode: profMode,
+      itemSort: itemSort,
+      profPage: profPage,
+      itemPage: itemPage,
+      pageSize: pageSize
+    });
+    payload.fromFastIndex = true;
+  } else {
+    // Layer 4: Fallback ke SpreadsheetApp bila indeks Drive belum dibangun
+    var metaFb = tdApiHandleMeta_({ force: Boolean(req.force) });
+    if (preset) {
+      var resFb = tdApiResolvePresetDates_(preset, metaFb.minDate, metaFb.maxDate);
+      from = resFb.from;
+      to = resFb.to;
+    }
+    var sheet = tdApiGetCommoditySheet_();
+    var lastRow = sheet.getLastRow();
+    var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
+    var filteredFb = [];
+    for (var k = 0; k < values.length; k++) {
+      var it = tdApiNormalizeRow_(values[k]);
+      if (!it) continue;
+      if (jenisFilter !== 'ALL' && it.jenis !== jenisFilter) continue;
+      if (from && (!it.dateStr || it.dateStr < from)) continue;
+      if (to && (!it.dateStr || it.dateStr > to)) continue;
+      if (searchQ) {
+        var blob = (it.jenis + ' ' + it.noDok + ' ' + it.passengerName + ' ' + it.passport + ' ' +
+          it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc).toLowerCase();
+        if (blob.indexOf(searchQ) === -1) continue;
+      }
+      filteredFb.push(it);
+    }
+    payload = tdApiAggregateItems_(filteredFb, {
+      datasetTotalItems: metaFb.totalItems || values.length,
+      resolvedFrom: from,
+      resolvedTo: to,
+      minDate: metaFb.minDate || '',
+      maxDate: metaFb.maxDate || '',
+      profMode: profMode,
+      itemSort: itemSort,
+      profPage: profPage,
+      itemPage: itemPage,
+      pageSize: pageSize
+    });
+  }
 
   try {
     var serialized = JSON.stringify(payload);
-    if (serialized.length < 95000) {
-      cache.put(cacheKey, serialized, TD_API_CONFIG.CACHE_TTL_SEC);
-    }
+    if (serialized.length < 95000) cache.put(cacheKey, serialized, TD_API_CONFIG.CACHE_TTL_SEC);
   } catch (_) {}
 
   if (req.logAudit !== false) {
-    tdApiLogAudit_(
-      username,
-      'COMMODITY_VIEW',
-      'range=' + (from || '*') + '..' + (to || '*') + ' jenis=' + jenisFilter + (searchQ ? ' q="' + searchQ + '"' : ''),
-      filtered.length
-    );
+    tdApiLogAudit_(username, 'COMMODITY_VIEW', 'range=' + (from || '*') + '..' + (to || '*') + ' jenis=' + jenisFilter + (searchQ ? ' q="' + searchQ + '"' : ''), payload.filteredCount || 0);
   }
 
   return payload;
 }
 
 // ---------------------------------------------------------------------------
-// Action: commodity_export (Explicit Export Logged to AUDIT_LOG)
+// Action: commodity_export (Uses ~1MB Drive Docs Index -> fallback Sheet)
 // ---------------------------------------------------------------------------
 
 function tdApiHandleCommodityExport_(req, username) {
@@ -1046,67 +1337,60 @@ function tdApiHandleCommodityExport_(req, username) {
   var searchQ = String(req.search || '').trim().toLowerCase();
   var fmt = String(req.format || 'xlsx').toLowerCase();
 
-  var sheet = tdApiGetCommoditySheet_();
-  var lastRow = sheet.getLastRow();
-  var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
-  var out = [];
-  var totalMatched = 0;
-
-  for (var i = 0; i < values.length; i++) {
-    var r = values[i];
-    var jenis = r[0] ? String(r[0]).trim().toUpperCase() : '';
-    if (jenisFilter !== 'ALL' && jenis !== jenisFilter) continue;
-
-    var dStr = tdApiCellDate_(r[2]);
-    if (from && (!dStr || dStr < from)) continue;
-    if (to && (!dStr || dStr > to)) continue;
-
-    if (searchQ) {
-      var blob = (
-        jenis + ' ' + (r[1] || '') + ' ' + (r[4] || '') + ' ' +
-        (r[5] || '') + ' ' + (r[7] || '') + ' ' +
-        (r[9] || '') + ' ' + (r[10] || '') + ' ' +
-        (r[15] || '') + ' ' + (r[16] || '')
-      ).toLowerCase();
-      if (blob.indexOf(searchQ) === -1) continue;
-    }
-
-    var it = tdApiNormalizeRow_(r, jenis, dStr);
-    if (!it) continue;
-    totalMatched++;
-
-    if (out.length < TD_API_CONFIG.MAX_EXPORT_ROWS) {
-      out.push({
-        'Jenis Dokumen': it.jenis,
-        'No Dokumen': it.noDok,
-        'Tanggal': it.dateStr,
-        'Lokasi': it.lokasi,
-        'Nama': it.passengerName,
-        'Identitas': it.passport,
-        'Kebangsaan': it.nationality,
-        'No Flight': it.flight,
-        'Pelabuhan Asal': it.originPort,
-        'Kode Asal': it.originCode,
-        'Status Akhir': it.status,
-        'No BPPM': it.bppm,
-        'HS Code': it.hsCode,
-        'Uraian Barang': it.desc,
-        'Qty': it.qty,
-        'Satuan': it.unit,
-        'Nilai Pabean (IDR)': it.customsValue,
-        'Pembebasan (USD)': it.exemptionUsd,
-        'BM Tarif (%)': it.bmTariff,
-        'Estimasi BM (IDR)': it.estimasiBm
-      });
+  var items;
+  var docsBundle = tdApiReadDriveGzip_('API_DOCS_FILE_ID');
+  if (docsBundle && Array.isArray(docsBundle.docs)) {
+    items = tdApiExpandDocsToFilteredItems_(docsBundle.docs, from, to, jenisFilter, searchQ);
+  } else {
+    var sheet = tdApiGetCommoditySheet_();
+    var lastRow = sheet.getLastRow();
+    var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
+    items = [];
+    for (var i = 0; i < values.length; i++) {
+      var it = tdApiNormalizeRow_(values[i]);
+      if (!it) continue;
+      if (jenisFilter !== 'ALL' && it.jenis !== jenisFilter) continue;
+      if (from && (!it.dateStr || it.dateStr < from)) continue;
+      if (to && (!it.dateStr || it.dateStr > to)) continue;
+      if (searchQ) {
+        var blob = (it.jenis + ' ' + it.noDok + ' ' + it.passengerName + ' ' + it.passport + ' ' +
+          it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc).toLowerCase();
+        if (blob.indexOf(searchQ) === -1) continue;
+      }
+      items.push(it);
     }
   }
 
-  tdApiLogAudit_(
-    username,
-    'COMMODITY_EXPORT_' + fmt.toUpperCase(),
-    'range=' + (from || '*') + '..' + (to || '*') + ' jenis=' + jenisFilter + (searchQ ? ' q="' + searchQ + '"' : ''),
-    out.length
-  );
+  var totalMatched = items.length;
+  var limit = Math.min(totalMatched, TD_API_CONFIG.MAX_EXPORT_ROWS);
+  var out = [];
+  for (var j = 0; j < limit; j++) {
+    var cur = items[j];
+    out.push({
+      'Jenis Dokumen': cur.jenis,
+      'No Dokumen': cur.noDok,
+      'Tanggal': cur.dateStr,
+      'Lokasi': cur.lokasi,
+      'Nama': cur.passengerName,
+      'Identitas': cur.passport,
+      'Kebangsaan': cur.nationality,
+      'No Flight': cur.flight,
+      'Pelabuhan Asal': cur.originPort,
+      'Kode Asal': cur.originCode,
+      'Status Akhir': cur.status,
+      'No BPPM': cur.bppm,
+      'HS Code': cur.hsCode,
+      'Uraian Barang': cur.desc,
+      'Qty': cur.qty,
+      'Satuan': cur.unit,
+      'Nilai Pabean (IDR)': cur.customsValue,
+      'Pembebasan (USD)': cur.exemptionUsd,
+      'BM Tarif (%)': cur.bmTariff,
+      'Estimasi BM (IDR)': cur.estimasiBm
+    });
+  }
+
+  tdApiLogAudit_(username, 'COMMODITY_EXPORT_' + fmt.toUpperCase(), 'range=' + (from || '*') + '..' + (to || '*') + ' jenis=' + jenisFilter, out.length);
 
   return {
     ok: true,

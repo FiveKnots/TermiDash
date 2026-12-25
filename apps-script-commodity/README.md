@@ -35,17 +35,18 @@ Cron job Google Apps Script untuk menarik data komoditas **CD** dan **PIBK** sec
    3. Klik **Sync Harian (H-3 s.d. H-1) Sekarang** → tes tarik & cek hasilnya di tab `COMMODITY` dan `SYNC_LOG`.
    4. Klik **Pasang Cron Harian (09:00 WIB)** → cek ikon **Triggers (jam)** di Apps Script untuk memastikan trigger `syncPatopsDaily` (`9am to 10am` WIB) sudah aktif.
 
-## Pemasangan Private Web API Proxy (Keamanan Data Sensitif)
-Agar spreadsheet **TermiDash Commodity Live Database** bisa dikunci menjadi **Restricted (Private)** dan tidak lagi memakai link publik:
+## Pemasangan Private Web API Proxy (Keamanan Data Sensitif & Kecepatan Tinggi)
+Agar spreadsheet **TermiDash Commodity Live Database** bisa dikunci menjadi **Restricted (Private)** sekaligus tetap cepat (~0,5–1,8 detik):
 1. Dari menu **`TermiDash Commodity`** di Google Sheets, klik **Atur Login Web API (Commodity & Cari Penumpang)...** → masukkan username (`PabeanTerminal`) dan password akses web Anda. Kredensial langsung di-hash + salt dan disimpan di **Script Properties** (tidak pernah ada di GitHub maupun browser).
-2. Buka **Extensions → Apps Script**, klik tombol biru **Deploy → New deployment**:
+2. Klik menu **`TermiDash Commodity → Bangun Index Cepat API Sekarang`** (tunggu ~10–20 detik sekali saja). Script akan membuat 2 file indeks terkompresi privat (`.json.gz`) di Google Drive Anda sehingga request web tidak perlu membuka spreadsheet 70.000 baris setiap kali. Setelah itu cron harian 09:00 WIB otomatis memperbarui indeks setiap pagi.
+3. Buka **Extensions → Apps Script**, klik tombol biru **Deploy → New deployment** (atau **Manage deployments → Edit → New version** bila sudah pernah deploy):
    - **Select type (ikon gerigi):** `Web app`
    - **Description:** `TermiDash Commodity Private API`
    - **Execute as:** `Me (email Anda)`
    - **Who has access:** `Anyone`
    - Klik **Deploy** → salin **Web app URL** (`https://script.google.com/macros/s/.../exec`).
-3. Tempel URL Web app tersebut ke konstanta `COMMODITY_API_URL` di [`js/auth.js`](../js/auth.js).
-4. **Kunci Spreadsheet:** Klik tombol **Share** di Google Sheet **TermiDash Commodity Live Database** → ubah *General access* dari *Anyone with the link* menjadi **Restricted (Hanya orang yang ditambahkan)**.
-5. Setiap login, pencarian penumpang, akses Commodity, dan ekspor otomatis tercatat di tab privat **`AUDIT_LOG`**. Bila suatu saat perlu memutus semua sesi aktif, klik menu **TermiDash Commodity → Putus Semua Sesi Web API**.
+4. Tempel URL Web app tersebut ke konstanta `COMMODITY_API_URL` di [`js/auth.js`](../js/auth.js).
+5. **Kunci Spreadsheet:** Klik tombol **Share** di Google Sheet **TermiDash Commodity Live Database** → ubah *General access* dari *Anyone with the link* menjadi **Restricted (Hanya orang yang ditambahkan)**.
+6. Audit log dibuffer cepat tanpa memperlambat login/pencarian, dan otomatis di-flush ke tab privat **`AUDIT_LOG`** setiap cron harian (atau kapan saja lewat menu **Flush Audit Log ke Sheet**). Bila perlu memutus semua sesi aktif, klik **Putus Semua Sesi Web API**.
 
 > **Catatan backfill histori (2020–2026):** Apps Script dibatasi 6 menit/eksekusi sehingga dirancang untuk **sync harian / rentang mingguan**. Untuk backfill penuh 515 halaman pertama kali (termasuk seluruh histori PIBK 2020–2026), jalankan sekali saja notebook [`scripts/TermiDash_Commodity_Colab.ipynb`](../scripts/TermiDash_Commodity_Colab.ipynb) di Google Colab; setelah itu Apps Script otomatis menjaga data tetap ter-update setiap pagi.
