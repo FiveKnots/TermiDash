@@ -2166,12 +2166,11 @@ html, body {
     width: 100%;
   }
   .quick-export-group .btn { width: 100%; min-width: 0; min-height: 38px; padding: 7px 10px; }
-  .quick-export-group #comm-status-badge {
+  .quick-export-group .comm-session-meta {
     grid-column: 1 / -1;
-    justify-self: start;
+    width: 100%;
     padding: 2px 0;
   }
-  .quick-export-group #comm-reload-btn,
   .quick-export-group #lookup-logout-btn {
     grid-column: 1 / -1;
   }

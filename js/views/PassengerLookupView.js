@@ -5,67 +5,16 @@
 // ============================================================
 import { ensureCommodityItems } from './CommodityView.js';
 import { fmtIDR, fmtIDRFull, fmtNum, fmtDateID } from '../utils.js';
+import {
+  verifyInternalCredentials,
+  isInternalUnlocked,
+  setInternalUnlocked,
+  onInternalAuthChange,
+  renderAccessGate,
+  wireAccessGate,
+} from '../auth.js';
 
-const AUTH_SESSION_KEY = 'termidash_lookup_session_v1';
-const AUTH_SALT = 'TermiDash::Lookup::';
-const AUTH_EXPECTED_HASH = 'd3da5634a17d7b61caf090f053eb086d8c3e4fd5a033487a725d04b6f4d6d10e';
 const PAGE_SIZE = 15;
-
-// Pure-JS SHA-256 (works identically on HTTPS and local HTTP previews)
-function sha256Hex(str) {
-  const bytes = new TextEncoder().encode(str);
-  const K = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ];
-  const H = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ];
-
-  const bitLen = bytes.length * 8;
-  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
-  const buf = new Uint8Array(paddedLen);
-  buf.set(bytes);
-  buf[bytes.length] = 0x80;
-  const view = new DataView(buf.buffer);
-  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
-  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
-
-  const w = new Uint32Array(64);
-  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
-
-  for (let i = 0; i < paddedLen; i += 64) {
-    for (let t = 0; t < 16; t++) w[t] = view.getUint32(i + t * 4, false);
-    for (let t = 16; t < 64; t++) {
-      const s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
-      const s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
-      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, h] = H;
-    for (let t = 0; t < 64; t++) {
-      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      const ch = (e & f) ^ (~e & g);
-      const t1 = (h + S1 + ch + K[t] + w[t]) >>> 0;
-      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      const maj = (a & b) ^ (a & c) ^ (b & c);
-      const t2 = (S0 + maj) >>> 0;
-      h = g; g = f; f = e; e = (d + t1) >>> 0;
-      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-    }
-    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0;
-    H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
-    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0;
-    H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
-  }
-  return H.map(x => x.toString(16).padStart(8, '0')).join('');
-}
 
 const esc = (s) =>
   String(s ?? '')
@@ -74,27 +23,7 @@ const esc = (s) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-export const verifyLookupCredentials = (username, password) => {
-  const u = String(username || '').trim().toLowerCase();
-  const p = String(password || '');
-  if (!u || !p) return false;
-  return sha256Hex(`${AUTH_SALT}${u}::${p}`) === AUTH_EXPECTED_HASH;
-};
-
-const isUnlocked = () => {
-  try {
-    return sessionStorage.getItem(AUTH_SESSION_KEY) === '1';
-  } catch (_) {
-    return false;
-  }
-};
-
-const setUnlocked = (val) => {
-  try {
-    if (val) sessionStorage.setItem(AUTH_SESSION_KEY, '1');
-    else sessionStorage.removeItem(AUTH_SESSION_KEY);
-  } catch (_) {}
-};
+export const verifyLookupCredentials = verifyInternalCredentials;
 
 // ============================================================
 // DOCUMENT GROUPING (Commodity Live DB)
@@ -180,39 +109,13 @@ export const PassengerLookupView = () => {
     <div id="tab-lookup" class="tab-panel">
 
       <!-- AUTH GATE (shown when locked) -->
-      <section class="lookup-gate-wrap" id="lookup-gate" aria-label="Autentikasi Akses Pencarian Penumpang">
-        <div class="lookup-gate-card">
-          <div class="lookup-gate-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
-              <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-            </svg>
-          </div>
-          <h2 class="lookup-gate-title">Akses Terbatas — Pencarian Dokumen Penumpang</h2>
-          <p class="lookup-gate-desc">Halaman ini menampilkan data identitas penumpang (Nomor Paspor &amp; Nama), nomor dokumen CD/PIBK, rincian barang, dan total bayar dari Commodity Live Database. Masuk untuk melanjutkan.</p>
-
-          <form id="lookup-login-form" class="lookup-login-form" autocomplete="on" novalidate>
-            <div class="filter-group">
-              <label for="lookup-username">USERNAME</label>
-              <input type="text" id="lookup-username" name="username" class="filter-input" placeholder="Masukkan username internal" autocomplete="username" required />
-            </div>
-            <div class="filter-group">
-              <label for="lookup-password">PASSWORD</label>
-              <div class="password-input-wrap">
-                <input type="password" id="lookup-password" name="password" class="filter-input" placeholder="Masukkan password" autocomplete="current-password" required />
-                <button type="button" class="password-toggle-btn" id="lookup-toggle-pass" aria-label="Tampilkan atau sembunyikan password" title="Tampilkan password">
-                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
-                    <circle cx="12" cy="12" r="3"/>
-                  </svg>
-                </button>
-              </div>
-            </div>
-            <p id="lookup-login-error" class="lookup-error" role="alert" hidden></p>
-            <button type="submit" class="btn btn-navy lookup-submit-btn">Buka Halaman Pencarian</button>
-          </form>
-        </div>
-      </section>
+      ${renderAccessGate({
+        prefix: 'lookup',
+        title: 'Akses Terbatas — Pencarian Dokumen Penumpang',
+        desc: 'Halaman ini menampilkan data identitas penumpang (Nomor Paspor &amp; Nama), nomor dokumen CD/PIBK, rincian barang, dan total bayar dari Commodity Live Database. Masuk untuk melanjutkan.',
+        buttonLabel: 'Buka Halaman Pencarian',
+        ariaLabel: 'Autentikasi Akses Pencarian Penumpang',
+      })}
 
       <!-- PROTECTED WORKSPACE (hidden until unlocked) -->
       <div id="lookup-workspace" hidden>
@@ -343,6 +246,7 @@ const populateYearFilter = (docs) => {
 };
 
 const ensureDocsLoaded = async () => {
+  if (!isInternalUnlocked()) return [];
   if (lookupState.indexed) return lookupState.allDocs;
   if (lookupState.loading) return lookupState.allDocs;
 
@@ -666,13 +570,32 @@ const exportLookupResults = (fmt) => {
   window.XLSX.writeFile(wb, `TermiDash_Penumpang_${safeQ}.${fmt}`, { bookType: fmt });
 };
 
-const syncGateVisibility = () => {
+const clearLookupDom = () => {
+  lookupState.results = [];
+  const qEl = document.getElementById('lookup-query');
+  if (qEl) qEl.value = '';
+  const listEl = document.getElementById('lookup-results-list');
+  if (listEl) listEl.innerHTML = '';
+  const sumSec = document.getElementById('lookup-summary-section');
+  if (sumSec) sumSec.hidden = true;
+  const chipsEl = document.getElementById('lookup-passenger-chips');
+  if (chipsEl) { chipsEl.hidden = true; chipsEl.innerHTML = ''; }
+  const pagEl = document.getElementById('lookup-pagination');
+  if (pagEl) pagEl.innerHTML = '';
+  const expX = document.getElementById('lookup-export-xlsx');
+  const expC = document.getElementById('lookup-export-csv');
+  if (expX) expX.disabled = true;
+  if (expC) expC.disabled = true;
+};
+
+const syncGateVisibility = (unlocked = isInternalUnlocked(), loadIfUnlocked = false) => {
   const gate = document.getElementById('lookup-gate');
   const workspace = document.getElementById('lookup-workspace');
-  const unlocked = isUnlocked();
   if (gate) gate.hidden = unlocked;
   if (workspace) workspace.hidden = !unlocked;
-  if (unlocked) {
+  if (!unlocked) {
+    clearLookupDom();
+  } else if (loadIfUnlocked || document.getElementById('tab-lookup')?.classList.contains('active')) {
     ensureDocsLoaded();
   }
 };
@@ -681,42 +604,18 @@ const wireLookupControls = () => {
   if (lookupState.wired) return;
   lookupState.wired = true;
 
-  // Login form
-  document.getElementById('lookup-login-form')?.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const uEl = document.getElementById('lookup-username');
-    const pEl = document.getElementById('lookup-password');
-    const errEl = document.getElementById('lookup-login-error');
-
-    if (verifyLookupCredentials(uEl?.value, pEl?.value)) {
-      if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
-      if (pEl) pEl.value = '';
-      setUnlocked(true);
-      syncGateVisibility();
-      setTimeout(() => document.getElementById('lookup-query')?.focus(), 80);
-    } else {
-      if (errEl) {
-        errEl.textContent = 'Username atau password tidak sesuai. Silakan periksa kembali.';
-        errEl.hidden = false;
-      }
-      pEl?.focus();
-    }
+  wireAccessGate('lookup', () => {
+    setTimeout(() => document.getElementById('lookup-query')?.focus(), 80);
   });
 
-  // Show/hide password toggle
-  document.getElementById('lookup-toggle-pass')?.addEventListener('click', () => {
-    const pEl = document.getElementById('lookup-password');
-    if (!pEl) return;
-    pEl.type = pEl.type === 'password' ? 'text' : 'password';
-  });
-
-  // Lock / logout
+  // Lock / logout (locks both Cari Penumpang & Commodity tabs)
   document.getElementById('lookup-logout-btn')?.addEventListener('click', () => {
-    setUnlocked(false);
-    lookupState.results = [];
-    const qEl = document.getElementById('lookup-query');
-    if (qEl) qEl.value = '';
-    syncGateVisibility();
+    setInternalUnlocked(false);
+  });
+
+  // Sync gate whenever auth changes from either Commodity or Cari Penumpang
+  onInternalAuthChange((unlocked) => {
+    syncGateVisibility(unlocked, false);
   });
 
   // Search & filters
@@ -740,10 +639,10 @@ const wireLookupControls = () => {
 
 export const initPassengerLookup = () => {
   wireLookupControls();
-  syncGateVisibility();
+  syncGateVisibility(isInternalUnlocked(), false);
 };
 
 export const openPassengerLookup = () => {
   wireLookupControls();
-  syncGateVisibility();
+  syncGateVisibility(isInternalUnlocked(), true);
 };

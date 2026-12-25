@@ -3,6 +3,13 @@
 // ============================================================
 import { fetchGoogleSheetsData } from '../api.js';
 import { fmtIDR, fmtIDRFull, fmtNum, parseAmount, shiftDateStr } from '../utils.js';
+import {
+  isInternalUnlocked,
+  setInternalUnlocked,
+  onInternalAuthChange,
+  renderAccessGate,
+  wireAccessGate,
+} from '../auth.js';
 
 export const COMMODITY_SHEET_ID = '1GeGoi9fRN2q2tYO6aU0V-ZfAbDBU00wLdTWgjO9ks-c';
 export const COMMODITY_SHEET_URL = `https://docs.google.com/spreadsheets/d/${COMMODITY_SHEET_ID}/export?format=csv`;
@@ -20,6 +27,18 @@ export const CommodityView = () => {
   return `
     <div id="tab-commodity" class="tab-panel">
 
+      <!-- AUTH GATE (shown when locked) -->
+      ${renderAccessGate({
+        prefix: 'comm',
+        title: 'Akses Terbatas — Commodity Intelligence',
+        desc: 'Halaman ini memuat data detail komoditas serta identitas penumpang (Nama &amp; Nomor Paspor) dari PATOPS CD/PIBK. Masuk dengan akun internal untuk melanjutkan.',
+        buttonLabel: 'Buka Halaman Commodity',
+        ariaLabel: 'Autentikasi Akses Commodity Intelligence',
+      })}
+
+      <!-- PROTECTED WORKSPACE (hidden until unlocked) -->
+      <div id="comm-workspace" hidden>
+
       <!-- STATUS & FILTER BAR -->
       <section class="filters-bar" aria-label="Filter data komoditas">
         <div class="filters-top-row">
@@ -31,10 +50,14 @@ export const CommodityView = () => {
             <button type="button" class="preset-pill" data-cpreset="all">Semua Tahun</button>
           </div>
           <div class="quick-export-group">
-            <span id="comm-status-badge" class="live-badge">Menunggu dibuka…</span>
+            <div class="lookup-session-meta comm-session-meta">
+              <span id="comm-status-badge" class="live-badge">Menunggu dibuka…</span>
+              <span class="lookup-user-pill">User: <strong>PabeanTerminal</strong></span>
+            </div>
             <button type="button" class="btn btn-secondary btn-sm" id="comm-export-xlsx">Excel</button>
             <button type="button" class="btn btn-secondary btn-sm" id="comm-export-csv">CSV</button>
             <button type="button" class="btn btn-ghost btn-sm" id="comm-reload-btn">Muat Ulang</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="comm-logout-btn">Kunci Halaman</button>
           </div>
         </div>
 
@@ -169,6 +192,7 @@ export const CommodityView = () => {
         <div class="pagination" id="comm-item-pagination"></div>
       </section>
 
+      </div>
     </div>
   `;
 };
@@ -595,9 +619,51 @@ const exportCommodityFile = (fmt) => {
   window.XLSX.writeFile(wb, fname, { bookType: fmt });
 };
 
+const clearCommodityDom = () => {
+  if (commState.chartHsBar) { commState.chartHsBar.destroy(); commState.chartHsBar = null; }
+  if (commState.chartOriginDoughnut) { commState.chartOriginDoughnut.destroy(); commState.chartOriginDoughnut = null; }
+  ['kpi-top-hs', 'kpi-top-port', 'kpi-avg-val', 'kpi-high-val'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '—';
+  });
+  const pt = document.getElementById('profiling-tbody');
+  if (pt) pt.innerHTML = '';
+  const bt = document.getElementById('commodity-breakdown-tbody');
+  if (bt) bt.innerHTML = '';
+  const pp = document.getElementById('comm-prof-pagination');
+  if (pp) pp.innerHTML = '';
+  const bp = document.getElementById('comm-item-pagination');
+  if (bp) bp.innerHTML = '';
+  const sEl = document.getElementById('comm-search');
+  if (sEl) sEl.value = '';
+};
+
+const applyCommodityGateUi = (unlocked = isInternalUnlocked()) => {
+  const gate = document.getElementById('comm-gate');
+  const workspace = document.getElementById('comm-workspace');
+  if (gate) gate.hidden = unlocked;
+  if (workspace) workspace.hidden = !unlocked;
+  if (!unlocked) {
+    clearCommodityDom();
+  }
+};
+
 const wireCommodityControls = () => {
   if (commState.wired) return;
   commState.wired = true;
+
+  wireAccessGate('comm');
+
+  document.getElementById('comm-logout-btn')?.addEventListener('click', () => {
+    setInternalUnlocked(false);
+  });
+
+  onInternalAuthChange((unlocked) => {
+    applyCommodityGateUi(unlocked);
+    if (unlocked && document.getElementById('tab-commodity')?.classList.contains('active')) {
+      loadCommodityData(false);
+    }
+  });
 
   document.querySelectorAll('#comm-preset-pills .preset-pill').forEach(btn => {
     btn.addEventListener('click', () => applyCommodityPreset(btn.dataset.cpreset));
@@ -631,6 +697,9 @@ let commodityFetchPromise = null;
  * parsed Commodity Live Database without downloading the CSV twice.
  */
 export const ensureCommodityItems = async (force = false) => {
+  if (!isInternalUnlocked()) {
+    throw new Error('Akses Commodity Live Database memerlukan autentikasi internal.');
+  }
   if (commState.loaded && !force) return commState.items;
   if (commodityFetchPromise && !force) return commodityFetchPromise;
 
@@ -650,6 +719,11 @@ export const ensureCommodityItems = async (force = false) => {
 
 export const loadCommodityData = async (force = false) => {
   wireCommodityControls();
+  if (!isInternalUnlocked()) {
+    applyCommodityGateUi(false);
+    return;
+  }
+  applyCommodityGateUi(true);
   if (commState.loading) return;
   if (commState.loaded && !force) {
     setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
@@ -668,6 +742,7 @@ export const loadCommodityData = async (force = false) => {
 
   try {
     await ensureCommodityItems(force);
+    if (!isInternalUnlocked()) return;
     setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
     applyCommodityPreset('2026');
   } catch (err) {
@@ -683,8 +758,9 @@ export const loadCommodityData = async (force = false) => {
 
 export const initCommodity = (appState) => {
   wireCommodityControls();
+  applyCommodityGateUi(isInternalUnlocked());
   if (appState) appState.reloadCommodityIfActive = () => {
-    if (commState.loaded && document.getElementById('tab-commodity')?.classList.contains('active')) {
+    if (isInternalUnlocked() && commState.loaded && document.getElementById('tab-commodity')?.classList.contains('active')) {
       renderCommodityDashboard();
     }
   };
