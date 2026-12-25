@@ -1,7 +1,7 @@
 // ============================================================
 // COMMODITY VIEW COMPONENT — Live PATOPS CD + PIBK Database
 // ============================================================
-import { fetchGoogleSheetsData } from '../api.js';
+import { fetchGoogleSheetsData } from '../api.js?v=20261225e';
 import { fmtIDR, fmtIDRFull, fmtNum, parseAmount, shiftDateStr } from '../utils.js';
 import {
   isInternalUnlocked,
@@ -9,7 +9,7 @@ import {
   onInternalAuthChange,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js';
+} from '../auth.js?v=20261225e';
 
 export const COMMODITY_SHEET_ID = '1GeGoi9fRN2q2tYO6aU0V-ZfAbDBU00wLdTWgjO9ks-c';
 export const COMMODITY_SHEET_URL = `https://docs.google.com/spreadsheets/d/${COMMODITY_SHEET_ID}/export?format=csv`;
@@ -90,7 +90,7 @@ export const CommodityView = () => {
       <section class="section-box td-loading-panel" id="comm-loading-state" role="status" aria-live="polite" hidden>
         <div class="td-loading-spinner" aria-hidden="true"></div>
         <p class="td-loading-title">Memuat Commodity Live Database…</p>
-        <p class="td-loading-sub">Sedang mengunduh dan memproses data komoditas &amp; penumpang CD/PIBK dari Google Sheets. Mohon tunggu sejenak.</p>
+        <p class="td-loading-sub" id="comm-loading-sub">Sedang mengunduh dan memproses data komoditas &amp; penumpang CD/PIBK dari Google Sheets. Mohon tunggu sejenak.</p>
         <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
         <div class="td-skel-grid" aria-hidden="true">
           <div class="td-skel-block td-skel-kpi"></div>
@@ -739,29 +739,57 @@ const wireCommodityControls = () => {
 };
 
 let commodityFetchPromise = null;
+const progressListeners = new Set();
+
+const notifyCommodityProgress = (info) => {
+  progressListeners.forEach(fn => {
+    try { fn(info); } catch (_) {}
+  });
+};
+
+const formatProgressLabel = ({ stage, rows }) => {
+  if (stage === 'downloading') return 'Mengunduh data CD & PIBK dari Google Sheets…';
+  if (stage === 'parsing') return rows > 0
+    ? `Memproses ${fmtNum(rows)} baris data komoditas & penumpang…`
+    : 'Membaca struktur data CSV…';
+  if (stage === 'parsed') return `Menyusun ${fmtNum(rows)} baris data…`;
+  return 'Menyiapkan tampilan data…';
+};
+
+const waitNextPaint = () => new Promise(resolve => {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
+  else setTimeout(resolve, 0);
+});
 
 /**
  * Shared loader so CommodityView and PassengerLookupView reuse the same
  * parsed Commodity Live Database without downloading the CSV twice.
  */
-export const ensureCommodityItems = async (force = false) => {
+export const ensureCommodityItems = async (force = false, onProgress = null) => {
   if (!isInternalUnlocked()) {
     throw new Error('Akses Commodity Live Database memerlukan autentikasi internal.');
   }
   if (commState.loaded && !force) return commState.items;
-  if (commodityFetchPromise && !force) return commodityFetchPromise;
 
-  commodityFetchPromise = (async () => {
-    const rawRows = await fetchGoogleSheetsData(COMMODITY_SHEET_URL);
-    commState.items = parseCommodityRows(rawRows);
-    commState.loaded = true;
-    return commState.items;
-  })();
+  if (typeof onProgress === 'function') progressListeners.add(onProgress);
 
+  let createdHere = false;
   try {
+    if (!commodityFetchPromise || force) {
+      createdHere = true;
+      commodityFetchPromise = (async () => {
+        const rawRows = await fetchGoogleSheetsData(COMMODITY_SHEET_URL, notifyCommodityProgress);
+        notifyCommodityProgress({ stage: 'indexing', rows: rawRows.length });
+        await waitNextPaint();
+        commState.items = parseCommodityRows(rawRows);
+        commState.loaded = true;
+        return commState.items;
+      })();
+    }
     return await commodityFetchPromise;
   } finally {
-    commodityFetchPromise = null;
+    if (typeof onProgress === 'function') progressListeners.delete(onProgress);
+    if (createdHere) commodityFetchPromise = null;
   }
 };
 
@@ -787,11 +815,21 @@ export const loadCommodityData = async (force = false) => {
   commState.loading = true;
   setCommBadge('Memuat Live Commodity…', 'is-loading');
   setCommodityLoadingUi(true);
-  const subEl = document.getElementById('kpi-top-hs-desc');
-  if (subEl) subEl.textContent = 'Mengunduh data CD & PIBK dari Google Sheets…';
+  const loadSubEl = document.getElementById('comm-loading-sub');
+  const setLoadSub = (msg) => { if (loadSubEl) loadSubEl.textContent = msg; };
+  setLoadSub('Menghubungkan & mengunduh data CD/PIBK dari Google Sheets…');
+
+  // Ensure the browser paints the animated loader before network/parse starts
+  await waitNextPaint();
 
   try {
-    await ensureCommodityItems(force);
+    await ensureCommodityItems(force, (info) => {
+      const msg = formatProgressLabel(info);
+      setLoadSub(msg);
+      if (info.stage === 'parsing' && info.rows > 0) {
+        setCommBadge(`Memproses ${fmtNum(info.rows)} baris…`, 'is-loading');
+      }
+    });
     if (!isInternalUnlocked()) return;
     setCommodityLoadingUi(false);
     setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
@@ -801,6 +839,7 @@ export const loadCommodityData = async (force = false) => {
     setCommodityLoadingUi(false);
     setCommBadge('Gagal Memuat', 'err');
     const topHsEl = document.getElementById('kpi-top-hs');
+    const subEl = document.getElementById('kpi-top-hs-desc');
     if (topHsEl) topHsEl.textContent = 'Data Error';
     if (subEl) subEl.textContent = 'Pastikan TermiDash Commodity Live Database sudah diatur ke "Anyone with the link → Viewer".';
   } finally {

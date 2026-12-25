@@ -3,7 +3,7 @@
 // Searches passenger documents & payment details directly from
 // TermiDash Commodity Live Database by passport or passenger name.
 // ============================================================
-import { ensureCommodityItems } from './CommodityView.js';
+import { ensureCommodityItems } from './CommodityView.js?v=20261225e';
 import { fmtIDR, fmtIDRFull, fmtNum, fmtDateID } from '../utils.js';
 import {
   verifyInternalCredentials,
@@ -12,7 +12,7 @@ import {
   onInternalAuthChange,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js';
+} from '../auth.js?v=20261225e';
 
 const PAGE_SIZE = 15;
 
@@ -270,7 +270,7 @@ const renderLoadingState = () => {
       <div class="td-loading-panel td-loading-inline" role="status" aria-live="polite">
         <div class="td-loading-spinner" aria-hidden="true"></div>
         <p class="td-loading-title">Memuat TermiDash Commodity Live Database…</p>
-        <p class="td-loading-sub">Sedang menyiapkan indeks pencarian dokumen CD &amp; PIBK berdasarkan Nomor Paspor dan Nama Penumpang. Mohon tunggu beberapa detik.</p>
+        <p class="td-loading-sub" id="lookup-loading-sub">Menghubungkan &amp; mengunduh data dokumen CD &amp; PIBK dari Google Sheets. Mohon tunggu beberapa detik.</p>
         <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
         <div class="td-skel-rows" aria-hidden="true">
           <div class="td-skel-block td-skel-row"></div>
@@ -281,6 +281,11 @@ const renderLoadingState = () => {
   }
 };
 
+const waitNextPaint = () => new Promise(resolve => {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
+  else setTimeout(resolve, 0);
+});
+
 const ensureDocsLoaded = async () => {
   if (!isInternalUnlocked()) return [];
   if (lookupState.indexed) return lookupState.allDocs;
@@ -290,9 +295,20 @@ const ensureDocsLoaded = async () => {
   setDbStatus('Memuat Commodity Live DB…', 'is-loading');
   setLookupLoadingControls(true);
   renderLoadingState();
+  await waitNextPaint();
 
   try {
-    const commItems = await ensureCommodityItems(false);
+    const commItems = await ensureCommodityItems(false, ({ stage, rows }) => {
+      const subEl = document.getElementById('lookup-loading-sub');
+      if (stage === 'downloading' && subEl) {
+        subEl.textContent = 'Mengunduh data CD & PIBK dari Google Sheets…';
+      } else if (stage === 'parsing' && rows > 0) {
+        setDbStatus(`Memproses ${fmtNum(rows)} baris…`, 'is-loading');
+        if (subEl) subEl.textContent = `Memproses ${fmtNum(rows)} baris data dokumen penumpang…`;
+      } else if (stage === 'indexing' && subEl) {
+        subEl.textContent = `Menyusun indeks pencarian dari ${fmtNum(rows)} item…`;
+      }
+    });
     if (!isInternalUnlocked()) return [];
     lookupState.allDocs = buildPassengerDocuments(commItems);
     lookupState.indexed = true;

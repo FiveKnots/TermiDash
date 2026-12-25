@@ -4,9 +4,9 @@ import { DashboardView, initDashboard, applyFilters } from './views/DashboardVie
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
-import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js';
-import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js';
-import { fetchGoogleSheetsData } from './api.js';
+import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261225e';
+import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261225e';
+import { fetchGoogleSheetsData } from './api.js?v=20261225e';
 import { parseRows, today } from './utils.js';
 
 // ============================================================
