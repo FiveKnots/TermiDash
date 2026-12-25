@@ -1,18 +1,18 @@
 // ============================================================
-// COMMODITY VIEW COMPONENT — Live PATOPS CD + PIBK Database
+// COMMODITY VIEW COMPONENT — Private PATOPS CD + PIBK API Proxy
+// All filtering, aggregation, and pagination run server-side inside
+// Google Apps Script against the Restricted Commodity spreadsheet.
 // ============================================================
-import { fetchGoogleSheetsData } from '../api.js?v=20261225e';
-import { fmtIDR, fmtIDRFull, fmtNum, parseAmount, shiftDateStr } from '../utils.js';
+import { fmtIDR, fmtIDRFull, fmtNum } from '../utils.js';
 import {
   isInternalUnlocked,
+  getInternalUsername,
   setInternalUnlocked,
   onInternalAuthChange,
+  callCommodityApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261225e';
-
-export const COMMODITY_SHEET_ID = '1GeGoi9fRN2q2tYO6aU0V-ZfAbDBU00wLdTWgjO9ks-c';
-export const COMMODITY_SHEET_URL = `https://docs.google.com/spreadsheets/d/${COMMODITY_SHEET_ID}/export?format=csv`;
+} from '../auth.js?v=20261225f';
 
 const PAGE_SIZE = 20;
 
@@ -31,7 +31,7 @@ export const CommodityView = () => {
       ${renderAccessGate({
         prefix: 'comm',
         title: 'Akses Terbatas — Commodity Intelligence',
-        desc: 'Halaman ini memuat data detail komoditas serta identitas penumpang (Nama &amp; Nomor Paspor) dari PATOPS CD/PIBK. Masuk dengan akun internal untuk melanjutkan.',
+        desc: 'Halaman ini mengakses data detail komoditas serta identitas penumpang (Nama &amp; Nomor Paspor) melalui Private API Proxy. Masuk dengan akun internal untuk melanjutkan.',
         buttonLabel: 'Buka Halaman Commodity',
         ariaLabel: 'Autentikasi Akses Commodity Intelligence',
       })}
@@ -52,7 +52,7 @@ export const CommodityView = () => {
           <div class="quick-export-group">
             <div class="lookup-session-meta comm-session-meta">
               <span id="comm-status-badge" class="live-badge">Menunggu dibuka…</span>
-              <span class="lookup-user-pill">User: <strong>PabeanTerminal</strong></span>
+              <span class="lookup-user-pill">User: <strong id="comm-user-name">PabeanTerminal</strong></span>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="comm-export-xlsx">Excel</button>
             <button type="button" class="btn btn-secondary btn-sm" id="comm-export-csv">CSV</button>
@@ -73,7 +73,7 @@ export const CommodityView = () => {
           <div class="filter-group">
             <label for="comm-jenis">JENIS DOKUMEN</label>
             <select id="comm-jenis" class="filter-input">
-              <option value="ALL">Semua (CD & PIBK)</option>
+              <option value="ALL">Semua (CD &amp; PIBK)</option>
               <option value="CD">CD (Customs Declaration)</option>
               <option value="PIBK">PIBK (BC 2.1)</option>
             </select>
@@ -86,11 +86,11 @@ export const CommodityView = () => {
         </div>
       </section>
 
-      <!-- LOADING STATE (shown while fetching/parsing Commodity Live DB) -->
+      <!-- LOADING STATE (shown while querying Private API Proxy) -->
       <section class="section-box td-loading-panel" id="comm-loading-state" role="status" aria-live="polite" hidden>
         <div class="td-loading-spinner" aria-hidden="true"></div>
         <p class="td-loading-title">Memuat Commodity Live Database…</p>
-        <p class="td-loading-sub" id="comm-loading-sub">Sedang mengunduh dan memproses data komoditas &amp; penumpang CD/PIBK dari Google Sheets. Mohon tunggu sejenak.</p>
+        <p class="td-loading-sub" id="comm-loading-sub">Menghubungi Private API Proxy untuk memproses ringkasan komoditas &amp; penumpang CD/PIBK. Mohon tunggu sejenak.</p>
         <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
         <div class="td-skel-grid" aria-hidden="true">
           <div class="td-skel-block td-skel-kpi"></div>
@@ -150,7 +150,7 @@ export const CommodityView = () => {
       <!-- JASTIP / PASSENGER PROFILING TABLE -->
       <section class="section-box">
         <div class="chart-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <span class="chart-title">PASSENGER & COMMODITY PROFILING (JASTIP INDICATORS)</span>
+          <span class="chart-title">PASSENGER &amp; COMMODITY PROFILING (JASTIP INDICATORS)</span>
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <select id="comm-profile-mode" class="filter-input" style="padding:4px 8px; font-size:12px;">
               <option value="jastip">Prioritas Repeat / Indikasi Jastip</option>
@@ -182,7 +182,7 @@ export const CommodityView = () => {
       <!-- COMMODITY BREAKDOWN TABLE -->
       <section class="section-box">
         <div class="chart-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-          <span class="chart-title">ITEM-LEVEL COMMODITY & VALUE BREAKDOWN</span>
+          <span class="chart-title">ITEM-LEVEL COMMODITY &amp; VALUE BREAKDOWN</span>
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <select id="comm-item-sort" class="filter-input" style="padding:4px 8px; font-size:12px;">
               <option value="value">Nilai Pabean Tertinggi</option>
@@ -223,72 +223,19 @@ const commState = {
   loaded: false,
   loading: false,
   wired: false,
-  items: [],
-  filtered: [],
+  activePreset: '2026',
   profPage: 1,
   itemPage: 1,
+  lastData: null,
+  reqSeq: 0,
   chartHsBar: null,
   chartOriginDoughnut: null,
 };
 
-const parseCommodityRows = (rawRows) => {
-  const out = [];
-  for (const r of rawRows) {
-    const jenis = String(r['Jenis Dokumen'] || '').trim().toUpperCase();
-    const noDok = String(r['No Dokumen'] || '-').trim();
-    const tgl = String(r['Tanggal'] || '').trim().slice(0, 10);
-    if (!jenis && !noDok) continue;
-
-    const nama = String(r['Nama'] || '-').trim();
-    const identitas = String(r['Identitas'] || '-').trim();
-    const airline = String(r['Airline'] || '').trim();
-    const flight = String(r['No Flight'] || '-').trim();
-    const originPort = String(r['Pelabuhan Asal'] || '-').trim();
-    const originCode = String(r['Kode Asal'] || '-').trim();
-    const hsCode = String(r['HS Code'] || '-').trim();
-    const desc = String(r['Uraian Barang'] || '-').trim();
-    const qty = Number(String(r['Qty'] || '0').replace(',', '.')) || 0;
-    const unit = String(r['Satuan'] || 'PK').trim();
-    const customsValue = parseAmount(r['Nilai Pabean']);
-    const exemptionUsd = Number(String(r['Pembebasan (USD)'] || '0').replace(',', '.')) || 0;
-    const bmTariff = Number(String(r['BM Tarif (%)'] || '0').replace(',', '.')) || 0;
-    const totalBayar = parseAmount(r['Total Bayar']);
-
-    const routeParts = [airline && airline !== '-' ? airline : '', flight && flight !== '-' ? flight : ''].filter(Boolean);
-    const route = `${routeParts.join(' ') || '-'} (${originCode})`;
-    const estimasiBm = Math.round(Math.max(0, customsValue) * (bmTariff / 100));
-
-    out.push({
-      jenis,
-      noDok,
-      dateStr: /^\d{4}-\d{2}-\d{2}$/.test(tgl) ? tgl : '',
-      lokasi: String(r['Lokasi'] || '-').trim(),
-      passengerName: nama,
-      passport: identitas,
-      nationality: String(r['Kebangsaan'] || '-').trim(),
-      flight,
-      airline,
-      originPort,
-      originCode,
-      destPort: String(r['Pelabuhan Tujuan'] || '-').trim(),
-      arrivalDate: String(r['Tgl Kedatangan'] || '-').trim(),
-      status: String(r['Status Akhir'] || '-').trim(),
-      bppm: String(r['No BPPM'] || '-').trim(),
-      route,
-      hsCode,
-      desc,
-      qty,
-      unit,
-      customsValue,
-      exemptionUsd,
-      bmTariff,
-      estimasiBm,
-      totalBayar,
-      searchBlob: `${jenis} ${noDok} ${nama} ${identitas} ${flight} ${originPort} ${originCode} ${hsCode} ${desc}`.toLowerCase(),
-    });
-  }
-  return out;
-};
+const waitNextPaint = () => new Promise(resolve => {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
+  else setTimeout(resolve, 0);
+});
 
 const getThemeColors = () => {
   const cs = getComputedStyle(document.documentElement);
@@ -329,19 +276,34 @@ const renderPagination = (containerId, page, totalItems, onPage) => {
   });
 };
 
-const renderCommodityDashboard = () => {
-  const items = commState.filtered;
-  const uniqueDocs = new Set(items.map(i => `${i.jenis}|${i.noDok}`)).size;
+const renderCommodityResponse = (data) => {
+  if (!data) return;
+  commState.lastData = data;
 
-  if (items.length === 0) {
+  if (data.resolvedFrom) {
+    const fEl = document.getElementById('comm-date-from');
+    if (fEl) fEl.value = data.resolvedFrom;
+  }
+  if (data.resolvedTo) {
+    const tEl = document.getElementById('comm-date-to');
+    if (tEl) tEl.value = data.resolvedTo;
+  }
+
+  if (!data.filteredCount) {
     ['kpi-top-hs', 'kpi-top-port', 'kpi-avg-val', 'kpi-high-val'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.textContent = '—';
     });
     const sub = document.getElementById('kpi-top-hs-desc');
     if (sub) sub.textContent = 'Tidak ada data pada filter aktif';
+    const portVol = document.getElementById('kpi-top-port-vol');
+    if (portVol) portVol.textContent = '0 item tercatat';
     const vol = document.getElementById('kpi-comm-volume');
     if (vol) vol.textContent = '0 item · 0 dokumen';
+    const hd = document.getElementById('kpi-high-desc');
+    if (hd) hd.textContent = '—';
+    if (commState.chartHsBar) { commState.chartHsBar.destroy(); commState.chartHsBar = null; }
+    if (commState.chartOriginDoughnut) { commState.chartOriginDoughnut.destroy(); commState.chartOriginDoughnut = null; }
     const pt = document.getElementById('profiling-tbody');
     if (pt) pt.innerHTML = '<tr><td colspan="7" class="text-muted" style="text-align:center;padding:24px;">Tidak ada data sesuai filter.</td></tr>';
     const bt = document.getElementById('commodity-breakdown-tbody');
@@ -351,62 +313,24 @@ const renderCommodityDashboard = () => {
     return;
   }
 
-  // Group HS Codes & Origin Ports in one pass
-  const hsMap = new Map();
-  const portMap = new Map();
-  const idDocMap = new Map(); // passport -> Set of docs (for Jastip frequency)
-  let totalValue = 0;
-  let valueCount = 0;
-  let highestItem = items[0];
-
-  for (const it of items) {
-    if (it.hsCode && it.hsCode !== '-') {
-      let h = hsMap.get(it.hsCode);
-      if (!h) { h = { code: it.hsCode, count: 0, qty: 0, val: 0, desc: it.desc }; hsMap.set(it.hsCode, h); }
-      h.count++;
-      h.qty += it.qty;
-      h.val += it.customsValue;
-      if (h.desc === '-' && it.desc !== '-') h.desc = it.desc;
-    }
-
-    if (it.originPort && it.originPort !== '-') {
-      let p = portMap.get(it.originPort);
-      if (!p) { p = { name: it.originPort, code: it.originCode, count: 0 }; portMap.set(it.originPort, p); }
-      p.count++;
-    }
-
-    if (it.passport && it.passport !== '-' && it.passport.length >= 4) {
-      let s = idDocMap.get(it.passport);
-      if (!s) { s = new Set(); idDocMap.set(it.passport, s); }
-      s.add(`${it.jenis}|${it.noDok}`);
-    }
-
-    if (it.customsValue > 0) {
-      totalValue += it.customsValue;
-      valueCount++;
-    }
-    if (it.customsValue > highestItem.customsValue) highestItem = it;
-  }
-
-  const hsSorted = Array.from(hsMap.values()).sort((a, b) => b.count - a.count);
-  const topHs = hsSorted[0] || { code: '—', count: 0, qty: 0, desc: '—' };
+  const topHs = data.topHs || { code: '—', count: 0, qty: 0, desc: '—' };
   document.getElementById('kpi-top-hs').textContent = topHs.code;
-  document.getElementById('kpi-top-hs-desc').textContent = `${topHs.desc.slice(0, 42)} (${fmtNum(topHs.count)} item · ${fmtNum(topHs.qty)} unit)`;
+  document.getElementById('kpi-top-hs-desc').textContent = `${String(topHs.desc || '—').slice(0, 42)} (${fmtNum(topHs.count)} item · ${fmtNum(topHs.qty)} unit)`;
 
-  const portSorted = Array.from(portMap.values()).sort((a, b) => b.count - a.count);
-  const topPort = portSorted[0] || { name: '—', count: 0 };
+  const topPort = data.topPort || { name: '—', count: 0 };
   document.getElementById('kpi-top-port').textContent = topPort.name;
   document.getElementById('kpi-top-port-vol').textContent = `${fmtNum(topPort.count)} item tercatat`;
 
-  document.getElementById('kpi-avg-val').textContent = valueCount > 0 ? fmtIDR(totalValue / valueCount) : '—';
-  document.getElementById('kpi-comm-volume').textContent = `${fmtNum(items.length)} item · ${fmtNum(uniqueDocs)} dokumen`;
+  document.getElementById('kpi-avg-val').textContent = data.avgValue > 0 ? fmtIDR(data.avgValue) : '—';
+  document.getElementById('kpi-comm-volume').textContent = `${fmtNum(data.filteredCount)} item · ${fmtNum(data.uniqueDocs)} dokumen`;
 
-  document.getElementById('kpi-high-val').textContent = fmtIDR(highestItem.customsValue);
-  document.getElementById('kpi-high-desc').textContent = `${highestItem.desc.slice(0, 42)} (${highestItem.jenis} ${highestItem.noDok})`;
+  const hi = data.highestItem || { customsValue: 0, desc: '—', jenis: '', noDok: '' };
+  document.getElementById('kpi-high-val').textContent = fmtIDR(hi.customsValue);
+  document.getElementById('kpi-high-desc').textContent = `${String(hi.desc || '—').slice(0, 42)} (${hi.jenis} ${hi.noDok})`;
 
   // Render Charts (theme-aware)
   const tc = getThemeColors();
-  const top8Hs = hsSorted.slice(0, 8);
+  const top8Hs = data.top8Hs || [];
   if (commState.chartHsBar) commState.chartHsBar.destroy();
   const barCtx = document.getElementById('chart-hs-bar');
   if (barCtx) {
@@ -431,7 +355,7 @@ const renderCommodityDashboard = () => {
             callbacks: {
               afterLabel: (ctx) => {
                 const h = top8Hs[ctx.dataIndex];
-                return `${h.desc.slice(0, 45)}\nTotal Qty: ${fmtNum(h.qty)} | Nilai: ${fmtIDR(h.val)}`;
+                return `${String(h.desc || '').slice(0, 45)}\nTotal Qty: ${fmtNum(h.qty)} | Nilai: ${fmtIDR(h.val)}`;
               },
             },
           },
@@ -444,11 +368,10 @@ const renderCommodityDashboard = () => {
     });
   }
 
-  const top6Ports = portSorted.slice(0, 6);
-  const otherPortsCount = portSorted.slice(6).reduce((s, p) => s + p.count, 0);
-  const donutLabels = top6Ports.map(p => p.name);
-  const donutVals = top6Ports.map(p => p.count);
-  if (otherPortsCount > 0) { donutLabels.push('Lainnya'); donutVals.push(otherPortsCount); }
+  const originPorts = data.originPorts || [];
+  const donutLabels = originPorts.map(p => p.name);
+  const donutVals = originPorts.map(p => p.count);
+  if (data.otherPortsCount > 0) { donutLabels.push('Lainnya'); donutVals.push(data.otherPortsCount); }
 
   if (commState.chartOriginDoughnut) commState.chartOriginDoughnut.destroy();
   const doughCtx = document.getElementById('chart-origin-doughnut');
@@ -477,180 +400,78 @@ const renderCommodityDashboard = () => {
     });
   }
 
-  // Render Paginated Profiling Table
-  const renderProfiling = () => {
-    const mode = document.getElementById('comm-profile-mode')?.value || 'jastip';
-    const sorted = items.slice().sort((a, b) => {
-      const fa = idDocMap.get(a.passport)?.size || 1;
-      const fb = idDocMap.get(b.passport)?.size || 1;
-      if (mode === 'jastip') {
-        if (fb !== fa) return fb - fa;
-        if (b.qty !== a.qty) return b.qty - a.qty;
-        return b.dateStr.localeCompare(a.dateStr);
-      }
-      if (mode === 'qty') return b.qty - a.qty || b.customsValue - a.customsValue;
-      return b.dateStr.localeCompare(a.dateStr);
-    });
+  // Profiling table
+  const profCountEl = document.getElementById('comm-prof-count');
+  if (profCountEl) profCountEl.textContent = `${fmtNum(data.repeatCount || 0)} identitas ≥3× kedatangan`;
 
-    const repeatCount = Array.from(idDocMap.values()).filter(s => s.size >= 3).length;
-    const profCountEl = document.getElementById('comm-prof-count');
-    if (profCountEl) profCountEl.textContent = `${fmtNum(repeatCount)} identitas ≥3× kedatangan`;
-
-    const start = (commState.profPage - 1) * PAGE_SIZE;
-    const slice = sorted.slice(start, start + PAGE_SIZE);
-    const tbody = document.getElementById('profiling-tbody');
-    if (tbody) {
-      tbody.innerHTML = slice.map(item => {
-        const freq = idDocMap.get(item.passport)?.size || 1;
-        const badgeStyle = freq >= 5
-          ? 'background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;'
-          : freq >= 3
-            ? 'background:#fffbeb;color:#b45309;border:1px solid #fde68a;'
-            : 'background:var(--bg-subtle);color:var(--text-secondary);border:1px solid var(--border);';
-        return `
-          <tr>
-            <td style="font-weight:600;">${esc(item.passengerName)}</td>
-            <td class="mono">${esc(item.passport)}</td>
-            <td><span class="doc-badge" style="${badgeStyle}">${freq}×</span></td>
-            <td><span class="loc-pill">${esc(item.route)}</span></td>
-            <td>${esc(item.desc)}</td>
-            <td class="num" style="font-weight:700;">${fmtNum(item.qty)}</td>
-            <td>${esc(item.unit)}</td>
-          </tr>
-        `;
-      }).join('');
-    }
-    renderPagination('comm-prof-pagination', commState.profPage, sorted.length, (nextP) => {
-      commState.profPage = nextP;
-      renderProfiling();
-    });
-  };
-
-  // Render Paginated Item-Level Breakdown Table
-  const renderBreakdown = () => {
-    const sortBy = document.getElementById('comm-item-sort')?.value || 'value';
-    const sorted = items.slice().sort((a, b) => {
-      if (sortBy === 'date') return b.dateStr.localeCompare(a.dateStr) || b.customsValue - a.customsValue;
-      if (sortBy === 'bm') return b.estimasiBm - a.estimasiBm || b.customsValue - a.customsValue;
-      return b.customsValue - a.customsValue;
-    });
-
-    const itemCountEl = document.getElementById('comm-item-count');
-    if (itemCountEl) itemCountEl.textContent = `Total Nilai Pabean: ${fmtIDR(totalValue)}`;
-
-    const start = (commState.itemPage - 1) * PAGE_SIZE;
-    const slice = sorted.slice(start, start + PAGE_SIZE);
-    const tbody = document.getElementById('commodity-breakdown-tbody');
-    if (tbody) {
-      tbody.innerHTML = slice.map(item => `
+  const profTbody = document.getElementById('profiling-tbody');
+  if (profTbody) {
+    profTbody.innerHTML = (data.profRows || []).map(item => {
+      const freq = item.freq || 1;
+      const badgeStyle = freq >= 5
+        ? 'background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;'
+        : freq >= 3
+          ? 'background:#fffbeb;color:#b45309;border:1px solid #fde68a;'
+          : 'background:var(--surface-2);color:var(--text-2);border:1px solid var(--border);';
+      return `
         <tr>
-          <td class="mono">${esc(item.dateStr || '—')}</td>
-          <td><span class="doc-badge badge-${esc(item.jenis)}">${esc(item.jenis)}</span></td>
-          <td class="mono">${esc(item.noDok)}</td>
-          <td class="mono">${esc(item.hsCode)}</td>
+          <td style="font-weight:600;">${esc(item.passengerName)}</td>
+          <td class="mono">${esc(item.passport)}</td>
+          <td><span class="doc-badge" style="${badgeStyle}">${freq}×</span></td>
+          <td><span class="loc-pill">${esc(item.route)}</span></td>
           <td>${esc(item.desc)}</td>
-          <td class="num">${fmtIDRFull(item.customsValue)}</td>
-          <td class="num">${item.exemptionUsd > 0 ? '$' + fmtNum(item.exemptionUsd) : '—'}</td>
-          <td class="num">${item.bmTariff}%</td>
-          <td class="num" style="font-weight:700; color:var(--green, #059669);">${fmtIDRFull(item.estimasiBm)}</td>
+          <td class="num" style="font-weight:700;">${fmtNum(item.qty)}</td>
+          <td>${esc(item.unit)}</td>
         </tr>
-      `).join('');
-    }
-    renderPagination('comm-item-pagination', commState.itemPage, sorted.length, (nextP) => {
-      commState.itemPage = nextP;
-      renderBreakdown();
-    });
-  };
-
-  renderProfiling();
-  renderBreakdown();
-};
-
-const applyCommodityFilters = () => {
-  const from = document.getElementById('comm-date-from')?.value || '';
-  const to = document.getElementById('comm-date-to')?.value || '';
-  const jenis = document.getElementById('comm-jenis')?.value || 'ALL';
-  const q = (document.getElementById('comm-search')?.value || '').trim().toLowerCase();
-
-  commState.filtered = commState.items.filter(it => {
-    if (jenis !== 'ALL' && it.jenis !== jenis) return false;
-    if (from && (!it.dateStr || it.dateStr < from)) return false;
-    if (to && (!it.dateStr || it.dateStr > to)) return false;
-    if (q && !it.searchBlob.includes(q)) return false;
-    return true;
+      `;
+    }).join('');
+  }
+  renderPagination('comm-prof-pagination', data.profPage || 1, data.profTotal || 0, (nextP) => {
+    commState.profPage = nextP;
+    fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
   });
 
-  commState.profPage = 1;
-  commState.itemPage = 1;
-  renderCommodityDashboard();
-};
+  // Item breakdown table
+  const itemCountEl = document.getElementById('comm-item-count');
+  if (itemCountEl) itemCountEl.textContent = `Total Nilai Pabean: ${fmtIDR(data.totalValue || 0)}`;
 
-const applyCommodityPreset = (preset) => {
-  const validDates = commState.items.map(i => i.dateStr).filter(d => d && d >= '2020-01-01').sort();
-  const minDate = validDates[0] || '2020-09-01';
-  const maxDate = validDates[validDates.length - 1] || '2026-12-21';
-
-  let from = minDate;
-  let to = maxDate;
-  if (preset === '30d') from = shiftDateStr(maxDate, -29);
-  else if (preset === '90d') from = shiftDateStr(maxDate, -89);
-  else if (preset === '2026') { from = '2026-01-01'; to = maxDate; }
-  else if (preset === '2025') { from = '2025-01-01'; to = '2025-12-31'; }
-
-  const fEl = document.getElementById('comm-date-from');
-  const tEl = document.getElementById('comm-date-to');
-  if (fEl) fEl.value = from;
-  if (tEl) tEl.value = to;
-
-  document.querySelectorAll('#comm-preset-pills .preset-pill').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.cpreset === preset);
+  const itemTbody = document.getElementById('commodity-breakdown-tbody');
+  if (itemTbody) {
+    itemTbody.innerHTML = (data.itemRows || []).map(item => `
+      <tr>
+        <td class="mono">${esc(item.dateStr || '—')}</td>
+        <td><span class="doc-badge badge-${esc(item.jenis)}">${esc(item.jenis)}</span></td>
+        <td class="mono">${esc(item.noDok)}</td>
+        <td class="mono">${esc(item.hsCode)}</td>
+        <td>${esc(item.desc)}</td>
+        <td class="num">${fmtIDRFull(item.customsValue)}</td>
+        <td class="num">${item.exemptionUsd > 0 ? '$' + fmtNum(item.exemptionUsd) : '—'}</td>
+        <td class="num">${item.bmTariff}%</td>
+        <td class="num" style="font-weight:700; color:var(--green, #059669);">${fmtIDRFull(item.estimasiBm)}</td>
+      </tr>
+    `).join('');
+  }
+  renderPagination('comm-item-pagination', data.itemPage || 1, data.itemTotal || 0, (nextP) => {
+    commState.itemPage = nextP;
+    fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
   });
-  applyCommodityFilters();
 };
 
-const exportCommodityFile = (fmt) => {
-  if (!commState.filtered.length || !window.XLSX) return;
-  const rows = commState.filtered.map(i => ({
-    'Jenis Dokumen': i.jenis,
-    'No Dokumen': i.noDok,
-    'Tanggal': i.dateStr,
-    'Lokasi': i.lokasi,
-    'Nama': i.passengerName,
-    'Identitas': i.passport,
-    'Kebangsaan': i.nationality,
-    'No Flight': i.flight,
-    'Pelabuhan Asal': i.originPort,
-    'Kode Asal': i.originCode,
-    'Status Akhir': i.status,
-    'No BPPM': i.bppm,
-    'HS Code': i.hsCode,
-    'Uraian Barang': i.desc,
-    'Qty': i.qty,
-    'Satuan': i.unit,
-    'Nilai Pabean (IDR)': i.customsValue,
-    'Pembebasan (USD)': i.exemptionUsd,
-    'BM Tarif (%)': i.bmTariff,
-    'Estimasi BM (IDR)': i.estimasiBm,
-  }));
-  const ws = window.XLSX.utils.json_to_sheet(rows);
-  const wb = window.XLSX.utils.book_new();
-  window.XLSX.utils.book_append_sheet(wb, ws, 'Commodity');
-  const from = document.getElementById('comm-date-from')?.value || 'all';
-  const to = document.getElementById('comm-date-to')?.value || 'all';
-  const fname = `TermiDash_Commodity_${from}_sd_${to}.${fmt}`;
-  window.XLSX.writeFile(wb, fname, { bookType: fmt });
-};
-
-const setCommodityLoadingUi = (loading) => {
+const setCommodityLoadingUi = (loading, fullLoader = true) => {
   const loader = document.getElementById('comm-loading-state');
   const content = document.getElementById('comm-data-content');
-  if (loader) {
-    loader.hidden = !loading;
-    loader.style.display = loading ? '' : 'none';
-  }
-  if (content) {
-    content.hidden = loading;
-    content.style.display = loading ? 'none' : '';
+  if (fullLoader) {
+    if (loader) {
+      loader.hidden = !loading;
+      loader.style.display = loading ? '' : 'none';
+    }
+    if (content) {
+      content.hidden = loading;
+      content.style.display = loading ? 'none' : '';
+    }
+  } else if (!loading) {
+    if (loader) { loader.hidden = true; loader.style.display = 'none'; }
+    if (content) { content.hidden = false; content.style.display = ''; }
   }
   ['comm-reload-btn', 'comm-apply-btn', 'comm-export-xlsx', 'comm-export-csv'].forEach(id => {
     const el = document.getElementById(id);
@@ -661,7 +482,9 @@ const setCommodityLoadingUi = (loading) => {
 };
 
 const clearCommodityDom = () => {
-  setCommodityLoadingUi(false);
+  setCommodityLoadingUi(false, true);
+  commState.loaded = false;
+  commState.lastData = null;
   if (commState.chartHsBar) { commState.chartHsBar.destroy(); commState.chartHsBar = null; }
   if (commState.chartOriginDoughnut) { commState.chartOriginDoughnut.destroy(); commState.chartOriginDoughnut = null; }
   ['kpi-top-hs', 'kpi-top-port', 'kpi-avg-val', 'kpi-high-val'].forEach(id => {
@@ -691,8 +514,105 @@ const applyCommodityGateUi = (unlocked = isInternalUnlocked()) => {
     workspace.hidden = !unlocked;
     workspace.style.display = unlocked ? '' : 'none';
   }
+  const userEl = document.getElementById('comm-user-name');
+  if (userEl && unlocked) userEl.textContent = getInternalUsername();
   if (!unlocked) {
     clearCommodityDom();
+  }
+};
+
+const fetchCommodityView = async ({ usePreset = false, logAudit = true, fullLoader = true } = {}) => {
+  if (!isInternalUnlocked()) {
+    applyCommodityGateUi(false);
+    return;
+  }
+
+  const seq = ++commState.reqSeq;
+  commState.loading = true;
+  setCommBadge('Memuat Private API…', 'is-loading');
+  setCommodityLoadingUi(true, fullLoader);
+
+  const loadSubEl = document.getElementById('comm-loading-sub');
+  if (loadSubEl) {
+    loadSubEl.textContent = 'Menghubungi Private API Proxy untuk memproses ringkasan komoditas & penumpang CD/PIBK…';
+  }
+
+  await waitNextPaint();
+
+  try {
+    const payload = {
+      preset: usePreset ? commState.activePreset : '',
+      dateFrom: usePreset ? '' : (document.getElementById('comm-date-from')?.value || ''),
+      dateTo: usePreset ? '' : (document.getElementById('comm-date-to')?.value || ''),
+      jenis: document.getElementById('comm-jenis')?.value || 'ALL',
+      search: (document.getElementById('comm-search')?.value || '').trim(),
+      profMode: document.getElementById('comm-profile-mode')?.value || 'jastip',
+      profPage: commState.profPage,
+      itemSort: document.getElementById('comm-item-sort')?.value || 'value',
+      itemPage: commState.itemPage,
+      pageSize: PAGE_SIZE,
+      logAudit,
+    };
+
+    const data = await callCommodityApi('commodity', payload);
+    if (seq !== commState.reqSeq || !isInternalUnlocked()) return;
+
+    commState.loaded = true;
+    setCommodityLoadingUi(false, true);
+    setCommBadge(`PRIVATE API (${fmtNum(data.datasetTotalItems || 0)} item)`, 'ok');
+    renderCommodityResponse(data);
+  } catch (err) {
+    if (seq !== commState.reqSeq) return;
+    console.error('Gagal memuat Commodity Private API:', err);
+    setCommodityLoadingUi(false, true);
+    if (!isInternalUnlocked()) return;
+    setCommBadge('Gagal Memuat', 'err');
+    const topHsEl = document.getElementById('kpi-top-hs');
+    const subEl = document.getElementById('kpi-top-hs-desc');
+    if (topHsEl) topHsEl.textContent = 'API Error';
+    if (subEl) subEl.textContent = err?.message || 'Gagal mengambil data dari Private API Proxy.';
+  } finally {
+    if (seq === commState.reqSeq) commState.loading = false;
+  }
+};
+
+const exportCommodityFile = async (fmt) => {
+  if (!isInternalUnlocked() || !window.XLSX) return;
+  const btnId = fmt === 'xlsx' ? 'comm-export-xlsx' : 'comm-export-csv';
+  const btn = document.getElementById(btnId);
+  const origText = btn?.textContent || fmt.toUpperCase();
+  if (btn) { btn.disabled = true; btn.textContent = 'Mengekspor…'; }
+  setCommBadge('Menyiapkan ekspor…', 'is-loading');
+
+  try {
+    const res = await callCommodityApi('commodity_export', {
+      dateFrom: document.getElementById('comm-date-from')?.value || '',
+      dateTo: document.getElementById('comm-date-to')?.value || '',
+      jenis: document.getElementById('comm-jenis')?.value || 'ALL',
+      search: (document.getElementById('comm-search')?.value || '').trim(),
+      format: fmt,
+    });
+
+    const rows = res.rows || [];
+    if (!rows.length) {
+      setCommBadge('Tidak ada data untuk diekspor', 'err');
+      return;
+    }
+
+    const ws = window.XLSX.utils.json_to_sheet(rows);
+    const wb = window.XLSX.utils.book_new();
+    window.XLSX.utils.book_append_sheet(wb, ws, 'Commodity');
+    const from = document.getElementById('comm-date-from')?.value || 'all';
+    const to = document.getElementById('comm-date-to')?.value || 'all';
+    window.XLSX.writeFile(wb, `TermiDash_Commodity_${from}_sd_${to}.${fmt}`, { bookType: fmt });
+
+    const note = res.truncated ? ` (dibatasi ${fmtNum(rows.length)} baris)` : '';
+    setCommBadge(`PRIVATE API (${fmtNum(commState.lastData?.datasetTotalItems || rows.length)} item)${note}`, 'ok');
+  } catch (err) {
+    console.error('Gagal ekspor Commodity:', err);
+    if (isInternalUnlocked()) setCommBadge('Gagal Ekspor', 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = origText; }
   }
 };
 
@@ -714,83 +634,50 @@ const wireCommodityControls = () => {
   });
 
   document.querySelectorAll('#comm-preset-pills .preset-pill').forEach(btn => {
-    btn.addEventListener('click', () => applyCommodityPreset(btn.dataset.cpreset));
+    btn.addEventListener('click', () => {
+      commState.activePreset = btn.dataset.cpreset || '2026';
+      commState.profPage = 1;
+      commState.itemPage = 1;
+      document.querySelectorAll('#comm-preset-pills .preset-pill').forEach(b => {
+        b.classList.toggle('active', b === btn);
+      });
+      fetchCommodityView({ usePreset: true, logAudit: true, fullLoader: true });
+    });
   });
-  document.getElementById('comm-apply-btn')?.addEventListener('click', applyCommodityFilters);
-  document.getElementById('comm-jenis')?.addEventListener('change', applyCommodityFilters);
+
+  const triggerManualFilter = () => {
+    commState.activePreset = '';
+    commState.profPage = 1;
+    commState.itemPage = 1;
+    document.querySelectorAll('#comm-preset-pills .preset-pill').forEach(b => b.classList.remove('active'));
+    fetchCommodityView({ usePreset: false, logAudit: true, fullLoader: true });
+  };
+
+  document.getElementById('comm-apply-btn')?.addEventListener('click', triggerManualFilter);
+  document.getElementById('comm-jenis')?.addEventListener('change', triggerManualFilter);
+  document.getElementById('comm-search')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      triggerManualFilter();
+    }
+  });
+
   document.getElementById('comm-profile-mode')?.addEventListener('change', () => {
     commState.profPage = 1;
-    renderCommodityDashboard();
+    fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
   });
   document.getElementById('comm-item-sort')?.addEventListener('change', () => {
     commState.itemPage = 1;
-    renderCommodityDashboard();
-  });
-
-  let searchTimer = null;
-  document.getElementById('comm-search')?.addEventListener('input', () => {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(applyCommodityFilters, 220);
+    fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
   });
 
   document.getElementById('comm-export-csv')?.addEventListener('click', () => exportCommodityFile('csv'));
   document.getElementById('comm-export-xlsx')?.addEventListener('click', () => exportCommodityFile('xlsx'));
-  document.getElementById('comm-reload-btn')?.addEventListener('click', () => loadCommodityData(true));
-};
-
-let commodityFetchPromise = null;
-const progressListeners = new Set();
-
-const notifyCommodityProgress = (info) => {
-  progressListeners.forEach(fn => {
-    try { fn(info); } catch (_) {}
+  document.getElementById('comm-reload-btn')?.addEventListener('click', () => {
+    commState.profPage = 1;
+    commState.itemPage = 1;
+    fetchCommodityView({ usePreset: Boolean(commState.activePreset), logAudit: true, fullLoader: true });
   });
-};
-
-const formatProgressLabel = ({ stage, rows }) => {
-  if (stage === 'downloading') return 'Mengunduh data CD & PIBK dari Google Sheets…';
-  if (stage === 'parsing') return rows > 0
-    ? `Memproses ${fmtNum(rows)} baris data komoditas & penumpang…`
-    : 'Membaca struktur data CSV…';
-  if (stage === 'parsed') return `Menyusun ${fmtNum(rows)} baris data…`;
-  return 'Menyiapkan tampilan data…';
-};
-
-const waitNextPaint = () => new Promise(resolve => {
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
-  else setTimeout(resolve, 0);
-});
-
-/**
- * Shared loader so CommodityView and PassengerLookupView reuse the same
- * parsed Commodity Live Database without downloading the CSV twice.
- */
-export const ensureCommodityItems = async (force = false, onProgress = null) => {
-  if (!isInternalUnlocked()) {
-    throw new Error('Akses Commodity Live Database memerlukan autentikasi internal.');
-  }
-  if (commState.loaded && !force) return commState.items;
-
-  if (typeof onProgress === 'function') progressListeners.add(onProgress);
-
-  let createdHere = false;
-  try {
-    if (!commodityFetchPromise || force) {
-      createdHere = true;
-      commodityFetchPromise = (async () => {
-        const rawRows = await fetchGoogleSheetsData(COMMODITY_SHEET_URL, notifyCommodityProgress);
-        notifyCommodityProgress({ stage: 'indexing', rows: rawRows.length });
-        await waitNextPaint();
-        commState.items = parseCommodityRows(rawRows);
-        commState.loaded = true;
-        return commState.items;
-      })();
-    }
-    return await commodityFetchPromise;
-  } finally {
-    if (typeof onProgress === 'function') progressListeners.delete(onProgress);
-    if (createdHere) commodityFetchPromise = null;
-  }
 };
 
 export const loadCommodityData = async (force = false) => {
@@ -801,58 +688,21 @@ export const loadCommodityData = async (force = false) => {
   }
   applyCommodityGateUi(true);
   if (commState.loading) return;
-  if (commState.loaded && !force) {
-    setCommodityLoadingUi(false);
-    setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
-    if (commState.filtered.length === 0 && commState.items.length > 0) {
-      applyCommodityPreset('2026');
-    } else {
-      renderCommodityDashboard();
-    }
+  if (commState.loaded && commState.lastData && !force) {
+    setCommodityLoadingUi(false, true);
+    setCommBadge(`PRIVATE API (${fmtNum(commState.lastData.datasetTotalItems || 0)} item)`, 'ok');
+    renderCommodityResponse(commState.lastData);
     return;
   }
-
-  commState.loading = true;
-  setCommBadge('Memuat Live Commodity…', 'is-loading');
-  setCommodityLoadingUi(true);
-  const loadSubEl = document.getElementById('comm-loading-sub');
-  const setLoadSub = (msg) => { if (loadSubEl) loadSubEl.textContent = msg; };
-  setLoadSub('Menghubungkan & mengunduh data CD/PIBK dari Google Sheets…');
-
-  // Ensure the browser paints the animated loader before network/parse starts
-  await waitNextPaint();
-
-  try {
-    await ensureCommodityItems(force, (info) => {
-      const msg = formatProgressLabel(info);
-      setLoadSub(msg);
-      if (info.stage === 'parsing' && info.rows > 0) {
-        setCommBadge(`Memproses ${fmtNum(info.rows)} baris…`, 'is-loading');
-      }
-    });
-    if (!isInternalUnlocked()) return;
-    setCommodityLoadingUi(false);
-    setCommBadge(`LIVE (${fmtNum(commState.items.length)} item)`, 'ok');
-    applyCommodityPreset('2026');
-  } catch (err) {
-    console.error('Gagal memuat Commodity Live Database:', err);
-    setCommodityLoadingUi(false);
-    setCommBadge('Gagal Memuat', 'err');
-    const topHsEl = document.getElementById('kpi-top-hs');
-    const subEl = document.getElementById('kpi-top-hs-desc');
-    if (topHsEl) topHsEl.textContent = 'Data Error';
-    if (subEl) subEl.textContent = 'Pastikan TermiDash Commodity Live Database sudah diatur ke "Anyone with the link → Viewer".';
-  } finally {
-    commState.loading = false;
-  }
+  await fetchCommodityView({ usePreset: Boolean(commState.activePreset || '2026'), logAudit: true, fullLoader: true });
 };
 
 export const initCommodity = (appState) => {
   wireCommodityControls();
   applyCommodityGateUi(isInternalUnlocked());
   if (appState) appState.reloadCommodityIfActive = () => {
-    if (isInternalUnlocked() && commState.loaded && document.getElementById('tab-commodity')?.classList.contains('active')) {
-      renderCommodityDashboard();
+    if (isInternalUnlocked() && commState.lastData && document.getElementById('tab-commodity')?.classList.contains('active')) {
+      renderCommodityResponse(commState.lastData);
     }
   };
 };

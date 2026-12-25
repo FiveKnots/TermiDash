@@ -164,6 +164,9 @@ function onOpen() {
     .addItem('Atur Login PATOPS...', 'menuSetCredentials_')
     .addItem('Pasang Cron Harian (09:00 WIB)', 'installCommodityDailyTrigger')
     .addItem('Hapus Cron Harian', 'menuRemoveTriggers_')
+    .addSeparator()
+    .addItem('Atur Login Web API (Commodity & Cari Penumpang)...', 'menuSetApiCredentials_')
+    .addItem('Putus Semua Sesi Web API', 'menuRevokeApiSessions_')
     .addToUi();
 }
 
@@ -643,6 +646,9 @@ function tdcPrependRows_(sheet, rows) {
       { column: 1, ascending: false },
       { column: 2, ascending: false }
     ]);
+  }
+  if (typeof tdApiInvalidateMetaCache_ === 'function') {
+    tdApiInvalidateMetaCache_();
   }
 }
 

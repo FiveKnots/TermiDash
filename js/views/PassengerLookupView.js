@@ -1,18 +1,19 @@
 // ============================================================
-// PASSENGER LOOKUP VIEW (Protected Internal Page)
-// Searches passenger documents & payment details directly from
-// TermiDash Commodity Live Database by passport or passenger name.
+// PASSENGER LOOKUP VIEW (Protected Internal Page — Private API)
+// Queries passenger documents & payment details on the server via
+// the Google Apps Script Private API Proxy so the browser only
+// receives matched documents, never the full 70k-row PII database.
 // ============================================================
-import { ensureCommodityItems } from './CommodityView.js?v=20261225e';
 import { fmtIDR, fmtIDRFull, fmtNum, fmtDateID } from '../utils.js';
 import {
-  verifyInternalCredentials,
   isInternalUnlocked,
+  getInternalUsername,
   setInternalUnlocked,
   onInternalAuthChange,
+  callCommodityApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261225e';
+} from '../auth.js?v=20261225f';
 
 const PAGE_SIZE = 15;
 
@@ -22,83 +23,6 @@ const esc = (s) =>
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-
-export const verifyLookupCredentials = verifyInternalCredentials;
-
-// ============================================================
-// DOCUMENT GROUPING (Commodity Live DB)
-// ============================================================
-
-/**
- * Group item-level Commodity rows into document-level records so each
- * passenger document displays its No Dokumen, No BPPM, Total Bayar, and full
- * list of items without double-counting document totals.
- */
-export const buildPassengerDocuments = (commodityItems) => {
-  const docMap = new Map();
-
-  for (const it of (commodityItems || [])) {
-    const docKey = (it.noDok && it.noDok !== '-')
-      ? `${it.jenis}|${it.noDok}|${it.dateStr}`
-      : `${it.jenis}|-|${it.dateStr}|${it.passport}|${it.passengerName}`;
-
-    let doc = docMap.get(docKey);
-    if (!doc) {
-      doc = {
-        docKey,
-        jenis: it.jenis,
-        noDok: it.noDok,
-        dateStr: it.dateStr,
-        year: (it.dateStr || '').slice(0, 4),
-        lokasi: it.lokasi,
-        passengerName: it.passengerName,
-        passport: it.passport,
-        nationality: it.nationality,
-        flight: it.flight,
-        airline: it.airline,
-        originPort: it.originPort,
-        originCode: it.originCode,
-        destPort: it.destPort,
-        arrivalDate: it.arrivalDate,
-        status: it.status,
-        bppm: it.bppm,
-        route: it.route,
-        totalBayar: 0,
-        totalCustomsValue: 0,
-        totalEstBm: 0,
-        items: [],
-      };
-      docMap.set(docKey, doc);
-    }
-
-    doc.totalBayar += it.totalBayar || 0;
-    doc.totalCustomsValue += it.customsValue || 0;
-    doc.totalEstBm += it.estimasiBm || 0;
-    doc.items.push({
-      hsCode: it.hsCode,
-      desc: it.desc,
-      qty: it.qty,
-      unit: it.unit,
-      customsValue: it.customsValue,
-      exemptionUsd: it.exemptionUsd,
-      bmTariff: it.bmTariff,
-      estimasiBm: it.estimasiBm,
-    });
-  }
-
-  const docs = [];
-  for (const doc of docMap.values()) {
-    docs.push({
-      ...doc,
-      nameNorm: (doc.passengerName || '').toLowerCase(),
-      passNorm: (doc.passport || '').toLowerCase(),
-      docNorm: `${doc.noDok || ''} ${doc.bppm || ''}`.toLowerCase(),
-    });
-  }
-
-  docs.sort((a, b) => (b.dateStr || '').localeCompare(a.dateStr || '') || b.totalBayar - a.totalBayar);
-  return docs;
-};
 
 // ============================================================
 // HTML TEMPLATE
@@ -112,7 +36,7 @@ export const PassengerLookupView = () => {
       ${renderAccessGate({
         prefix: 'lookup',
         title: 'Akses Terbatas — Pencarian Dokumen Penumpang',
-        desc: 'Halaman ini menampilkan data identitas penumpang (Nomor Paspor &amp; Nama), nomor dokumen CD/PIBK, rincian barang, dan total bayar dari Commodity Live Database. Masuk untuk melanjutkan.',
+        desc: 'Halaman ini mencari data identitas penumpang (Nomor Paspor &amp; Nama), nomor dokumen CD/PIBK, rincian barang, dan total bayar secara aman melalui Private API Proxy. Masuk untuk melanjutkan.',
         buttonLabel: 'Buka Halaman Pencarian',
         ariaLabel: 'Autentikasi Akses Pencarian Penumpang',
       })}
@@ -124,8 +48,8 @@ export const PassengerLookupView = () => {
         <section class="filters-bar" aria-label="Pencarian dokumen berdasarkan paspor atau nama penumpang">
           <div class="filters-top-row">
             <div class="lookup-session-meta">
-              <span class="live-badge" id="lookup-db-status">Memuat Commodity Live DB…</span>
-              <span class="lookup-user-pill">User: <strong>PabeanTerminal</strong></span>
+              <span class="live-badge" id="lookup-db-status">Menghubungkan ke Private API…</span>
+              <span class="lookup-user-pill">User: <strong id="lookup-user-name">PabeanTerminal</strong></span>
             </div>
             <div class="quick-export-group">
               <button type="button" class="btn btn-secondary btn-sm" id="lookup-export-xlsx" disabled>Excel</button>
@@ -198,18 +122,32 @@ export const PassengerLookupView = () => {
 
 const lookupState = {
   wired: false,
-  indexed: false,
+  metaLoaded: false,
   loading: false,
-  allDocs: [],
+  meta: null,
   results: [],
   page: 1,
+  reqSeq: 0,
 };
+
+const waitNextPaint = () => new Promise(resolve => {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
+  else setTimeout(resolve, 0);
+});
 
 const setDbStatus = (text, cls = '') => {
   const el = document.getElementById('lookup-db-status');
   if (el) {
     el.textContent = text;
     el.className = 'live-badge' + (cls ? ' ' + cls : '');
+  }
+};
+
+const setLookupLoadingControls = (loading, label = 'Memuat…') => {
+  const btn = document.getElementById('lookup-search-btn');
+  if (btn) {
+    btn.disabled = loading;
+    btn.textContent = loading ? label : 'Cari Data';
   }
 };
 
@@ -235,25 +173,7 @@ const renderInitialPrompt = (msg, sub) => {
   }
 };
 
-const populateYearFilter = (docs) => {
-  const sel = document.getElementById('lookup-year');
-  if (!sel) return;
-  const years = [...new Set(docs.map(d => d.year).filter(y => y && y >= '2020' && y <= '2030'))].sort().reverse();
-  const prev = sel.value || 'ALL';
-  sel.innerHTML = `<option value="ALL">Semua Tahun</option>` +
-    years.map(y => `<option value="${esc(y)}">${esc(y)}</option>`).join('');
-  sel.value = years.includes(prev) ? prev : 'ALL';
-};
-
-const setLookupLoadingControls = (loading) => {
-  const btn = document.getElementById('lookup-search-btn');
-  if (btn) {
-    btn.disabled = loading;
-    btn.textContent = loading ? 'Memuat…' : 'Cari Data';
-  }
-};
-
-const renderLoadingState = () => {
+const renderLoadingState = (title, sub) => {
   const listEl = document.getElementById('lookup-results-list');
   const sumSec = document.getElementById('lookup-summary-section');
   const pagEl = document.getElementById('lookup-pagination');
@@ -262,15 +182,15 @@ const renderLoadingState = () => {
   const expC = document.getElementById('lookup-export-csv');
   if (sumSec) sumSec.hidden = true;
   if (pagEl) pagEl.innerHTML = '';
-  if (cntEl) cntEl.textContent = 'Memuat data dokumen penumpang…';
+  if (cntEl) cntEl.textContent = title;
   if (expX) expX.disabled = true;
   if (expC) expC.disabled = true;
   if (listEl) {
     listEl.innerHTML = `
       <div class="td-loading-panel td-loading-inline" role="status" aria-live="polite">
         <div class="td-loading-spinner" aria-hidden="true"></div>
-        <p class="td-loading-title">Memuat TermiDash Commodity Live Database…</p>
-        <p class="td-loading-sub" id="lookup-loading-sub">Menghubungkan &amp; mengunduh data dokumen CD &amp; PIBK dari Google Sheets. Mohon tunggu beberapa detik.</p>
+        <p class="td-loading-title">${esc(title)}</p>
+        <p class="td-loading-sub" id="lookup-loading-sub">${esc(sub)}</p>
         <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
         <div class="td-skel-rows" aria-hidden="true">
           <div class="td-skel-block td-skel-row"></div>
@@ -281,59 +201,59 @@ const renderLoadingState = () => {
   }
 };
 
-const waitNextPaint = () => new Promise(resolve => {
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
-  else setTimeout(resolve, 0);
-});
+const populateYearFilter = (years) => {
+  const sel = document.getElementById('lookup-year');
+  if (!sel) return;
+  const list = Array.isArray(years) ? years : [];
+  const prev = sel.value || 'ALL';
+  sel.innerHTML = `<option value="ALL">Semua Tahun</option>` +
+    list.map(y => `<option value="${esc(y)}">${esc(y)}</option>`).join('');
+  sel.value = list.includes(prev) ? prev : 'ALL';
+};
 
-const ensureDocsLoaded = async () => {
-  if (!isInternalUnlocked()) return [];
-  if (lookupState.indexed) return lookupState.allDocs;
-  if (lookupState.loading) return lookupState.allDocs;
-
-  lookupState.loading = true;
-  setDbStatus('Memuat Commodity Live DB…', 'is-loading');
-  setLookupLoadingControls(true);
-  renderLoadingState();
-  await waitNextPaint();
-
-  try {
-    const commItems = await ensureCommodityItems(false, ({ stage, rows }) => {
-      const subEl = document.getElementById('lookup-loading-sub');
-      if (stage === 'downloading' && subEl) {
-        subEl.textContent = 'Mengunduh data CD & PIBK dari Google Sheets…';
-      } else if (stage === 'parsing' && rows > 0) {
-        setDbStatus(`Memproses ${fmtNum(rows)} baris…`, 'is-loading');
-        if (subEl) subEl.textContent = `Memproses ${fmtNum(rows)} baris data dokumen penumpang…`;
-      } else if (stage === 'indexing' && subEl) {
-        subEl.textContent = `Menyusun indeks pencarian dari ${fmtNum(rows)} item…`;
-      }
-    });
-    if (!isInternalUnlocked()) return [];
-    lookupState.allDocs = buildPassengerDocuments(commItems);
-    lookupState.indexed = true;
-    populateYearFilter(lookupState.allDocs);
-
-    setDbStatus(`LIVE · ${fmtNum(lookupState.allDocs.length)} dokumen (${fmtNum(commItems.length)} item)`, 'ok');
-
-    const q = (document.getElementById('lookup-query')?.value || '').trim();
-    if (q.length >= 2) {
-      runLookupSearch();
-    } else {
+const ensureMetaLoaded = async () => {
+  if (!isInternalUnlocked()) return;
+  if (lookupState.metaLoaded && lookupState.meta) {
+    setDbStatus(`PRIVATE API · ${fmtNum(lookupState.meta.totalDocs)} dok (${fmtNum(lookupState.meta.totalItems)} item)`, 'ok');
+    if (lookupState.results.length === 0) {
       renderInitialPrompt(
         'Siap mencari dokumen penumpang',
         'Ketik minimal 2 karakter Nomor Paspor / Identitas (mis. X7526386) atau Nama Penumpang, lalu tekan Enter atau klik Cari Data.'
       );
     }
-    return lookupState.allDocs;
-  } catch (err) {
-    console.error('Gagal memuat Commodity Live Database:', err);
-    setDbStatus('Gagal memuat database', 'err');
+    return;
+  }
+  if (lookupState.loading) return;
+
+  lookupState.loading = true;
+  setDbStatus('Menghubungkan ke Private API…', 'is-loading');
+  setLookupLoadingControls(true, 'Memuat…');
+  renderLoadingState(
+    'Menghubungkan ke Private API Commodity…',
+    'Memverifikasi sesi dan mengambil metadata database privat CD & PIBK. Mohon tunggu sejenak.'
+  );
+  await waitNextPaint();
+
+  try {
+    const meta = await callCommodityApi('meta');
+    if (!isInternalUnlocked()) return;
+    lookupState.meta = meta;
+    lookupState.metaLoaded = true;
+    populateYearFilter(meta.years);
+
+    setDbStatus(`PRIVATE API · ${fmtNum(meta.totalDocs)} dok (${fmtNum(meta.totalItems)} item)`, 'ok');
     renderInitialPrompt(
-      'Gagal memuat TermiDash Commodity Live Database',
-      'Periksa koneksi internet dan pastikan Google Sheet Commodity sudah diatur ke "Anyone with the link → Viewer".'
+      'Siap mencari dokumen penumpang',
+      'Ketik minimal 2 karakter Nomor Paspor / Identitas (mis. X7526386) atau Nama Penumpang, lalu tekan Enter atau klik Cari Data.'
     );
-    return [];
+  } catch (err) {
+    console.error('Gagal memuat metadata Private API:', err);
+    if (!isInternalUnlocked()) return;
+    setDbStatus('Gagal terhubung ke API', 'err');
+    renderInitialPrompt(
+      'Gagal terhubung ke Private API Proxy',
+      err?.message || 'Periksa koneksi internet dan pastikan deployment Web App Apps Script sudah aktif.'
+    );
   } finally {
     lookupState.loading = false;
     setLookupLoadingControls(false);
@@ -358,7 +278,7 @@ const renderLookupPage = () => {
         ? 'match-warn'
         : 'match-muted';
 
-    const itemsRows = doc.items.map(it => `
+    const itemsRows = (doc.items || []).map(it => `
       <tr>
         <td class="mono">${esc(it.hsCode)}</td>
         <td class="lookup-desc-cell">${esc(it.desc)}</td>
@@ -422,9 +342,9 @@ const renderLookupPage = () => {
           </div>
         </div>
 
-        <details class="lookup-items-details" ${doc.items.length <= 3 ? 'open' : ''}>
+        <details class="lookup-items-details" ${(doc.items || []).length <= 3 ? 'open' : ''}>
           <summary class="lookup-items-summary">
-            Rincian Barang (${fmtNum(doc.items.length)} item · Nilai Pabean ${fmtIDRFull(doc.totalCustomsValue)})
+            Rincian Barang (${fmtNum((doc.items || []).length)} item · Nilai Pabean ${fmtIDRFull(doc.totalCustomsValue)})
           </summary>
           <div class="mobile-scroll">
             <table class="breakdown-table lookup-items-table">
@@ -464,133 +384,146 @@ const renderLookupPage = () => {
   }
 };
 
-const runLookupSearch = () => {
+const runLookupSearch = async () => {
+  if (!isInternalUnlocked()) return;
   const qRaw = (document.getElementById('lookup-query')?.value || '').trim();
-  const q = qRaw.toLowerCase();
   const mode = document.getElementById('lookup-field-mode')?.value || 'all';
   const jenis = document.getElementById('lookup-jenis')?.value || 'ALL';
   const year = document.getElementById('lookup-year')?.value || 'ALL';
 
-  if (q.length < 2) {
+  if (qRaw.length < 2) {
     lookupState.results = [];
     renderInitialPrompt(
       'Masukkan minimal 2 karakter untuk mencari',
-      'Ketik Nomor Paspor / NIK / NPWP atau Nama Penumpang pada kolom pencarian di atas.'
+      'Ketik Nomor Paspor / NIK / NPWP atau Nama Penumpang pada kolom pencarian di atas lalu tekan Enter.'
     );
     return;
   }
 
-  const tokens = q.split(/\s+/).filter(Boolean);
-  const filtered = lookupState.allDocs.filter(doc => {
-    if (jenis !== 'ALL' && doc.jenis !== jenis) return false;
-    if (year !== 'ALL' && doc.year !== year) return false;
+  const seq = ++lookupState.reqSeq;
+  lookupState.loading = true;
+  setDbStatus(`Mencari "${qRaw}"…`, 'is-loading');
+  setLookupLoadingControls(true, 'Mencari…');
+  renderLoadingState(
+    `Mencari dokumen untuk "${qRaw}"…`,
+    'Pencarian diproses langsung di server Private API Proxy sehingga data penumpang lain tetap terlindungi.'
+  );
+  await waitNextPaint();
 
-    if (mode === 'passport') {
-      return tokens.every(t => doc.passNorm.includes(t));
-    }
-    if (mode === 'name') {
-      return tokens.every(t => doc.nameNorm.includes(t));
-    }
-    const combined = `${doc.passNorm} ${doc.nameNorm} ${doc.docNorm}`;
-    return tokens.every(t => combined.includes(t));
-  });
+  try {
+    const res = await callCommodityApi('search', {
+      query: qRaw,
+      fieldMode: mode,
+      jenis,
+      year,
+    });
+    if (seq !== lookupState.reqSeq || !isInternalUnlocked()) return;
 
-  lookupState.results = filtered;
-  lookupState.page = 1;
+    const docs = res.docs || [];
+    lookupState.results = docs;
+    lookupState.page = 1;
 
-  const expX = document.getElementById('lookup-export-xlsx');
-  const expC = document.getElementById('lookup-export-csv');
-  if (expX) expX.disabled = filtered.length === 0;
-  if (expC) expC.disabled = filtered.length === 0;
-
-  if (filtered.length === 0) {
-    renderInitialPrompt(
-      `Tidak ditemukan dokumen untuk "${qRaw}"`,
-      'Periksa ejaan nama atau nomor paspor, atau ubah filter Jenis Dokumen / Tahun ke "Semua".'
-    );
-    return;
-  }
-
-  const cdCount = filtered.filter(d => d.jenis === 'CD').length;
-  const pibkCount = filtered.filter(d => d.jenis === 'PIBK').length;
-  const totalBayar = filtered.reduce((s, d) => s + d.totalBayar, 0);
-  const totalCustoms = filtered.reduce((s, d) => s + d.totalCustomsValue, 0);
-  const totalEstBm = filtered.reduce((s, d) => s + d.totalEstBm, 0);
-  const totalItems = filtered.reduce((s, d) => s + d.items.length, 0);
-
-  const uniquePax = new Map();
-  for (const d of filtered) {
-    const pk = `${d.passport}|${d.passengerName}`;
-    if (!uniquePax.has(pk)) uniquePax.set(pk, { passport: d.passport, name: d.passengerName, count: 0 });
-    uniquePax.get(pk).count++;
-  }
-
-  const sumSec = document.getElementById('lookup-summary-section');
-  const sumMeta = document.getElementById('lookup-summary-meta');
-  const sumGrid = document.getElementById('lookup-summary-grid');
-  const chipsEl = document.getElementById('lookup-passenger-chips');
-  const cntEl = document.getElementById('lookup-result-count');
-
-  if (sumSec) sumSec.hidden = false;
-  if (sumMeta) sumMeta.textContent = `Kata kunci: "${qRaw}" · ${fmtNum(uniquePax.size)} identitas · ${fmtNum(filtered.length)} dokumen`;
-  if (cntEl) cntEl.textContent = `${fmtNum(filtered.length)} dokumen ditemukan (CD: ${fmtNum(cdCount)} · PIBK: ${fmtNum(pibkCount)})`;
-
-  if (sumGrid) {
-    sumGrid.innerHTML = `
-      <div class="insight-card tone-info">
-        <span class="insight-tag">DOKUMEN DITEMUKAN</span>
-        <div class="insight-metric">${fmtNum(filtered.length)}</div>
-        <div class="insight-title">${fmtNum(uniquePax.size)} identitas unik</div>
-        <div class="insight-detail">CD: ${fmtNum(cdCount)} dok · PIBK: ${fmtNum(pibkCount)} dok</div>
-      </div>
-      <div class="insight-card tone-positive">
-        <span class="insight-tag">TOTAL BAYAR TERCATAT</span>
-        <div class="insight-metric">${fmtIDR(totalBayar)}</div>
-        <div class="insight-title">${fmtIDRFull(totalBayar)}</div>
-        <div class="insight-detail">Akumulasi Total Bayar (PIBK PATOPS)</div>
-      </div>
-      <div class="insight-card tone-accent">
-        <span class="insight-tag">TOTAL NILAI PABEAN</span>
-        <div class="insight-metric">${fmtIDR(totalCustoms)}</div>
-        <div class="insight-title">${fmtNum(totalItems)} item barang</div>
-        <div class="insight-detail">${fmtIDRFull(totalCustoms)}</div>
-      </div>
-      <div class="insight-card tone-neutral">
-        <span class="insight-tag">ESTIMASI BEA MASUK</span>
-        <div class="insight-metric">${fmtIDR(totalEstBm)}</div>
-        <div class="insight-title">${fmtIDRFull(totalEstBm)}</div>
-        <div class="insight-detail">Berdasarkan Nilai Pabean × Tarif BM HS</div>
-      </div>
-    `;
-  }
-
-  // Quick-narrow chips when 2..12 distinct passengers match
-  if (chipsEl) {
-    const paxList = Array.from(uniquePax.values()).sort((a, b) => b.count - a.count);
-    if (paxList.length > 1 && paxList.length <= 12) {
-      chipsEl.hidden = false;
-      chipsEl.innerHTML = `
-        <span class="lookup-chips-label">Saring identitas:</span>
-        ${paxList.map(p => `
-          <button type="button" class="preset-pill lookup-pax-chip" data-pass="${esc(p.passport !== '-' ? p.passport : p.name)}">
-            ${esc(p.name)} · <span class="mono">${esc(p.passport)}</span> (${p.count})
-          </button>
-        `).join('')}
-      `;
-      chipsEl.querySelectorAll('.lookup-pax-chip').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const inp = document.getElementById('lookup-query');
-          if (inp) inp.value = btn.dataset.pass || '';
-          runLookupSearch();
-        });
-      });
+    if (lookupState.meta) {
+      setDbStatus(`PRIVATE API · ${fmtNum(lookupState.meta.totalDocs)} dok (${fmtNum(lookupState.meta.totalItems)} item)`, 'ok');
     } else {
-      chipsEl.hidden = true;
-      chipsEl.innerHTML = '';
+      setDbStatus('PRIVATE API · Terhubung', 'ok');
+    }
+
+    const expX = document.getElementById('lookup-export-xlsx');
+    const expC = document.getElementById('lookup-export-csv');
+    if (expX) expX.disabled = docs.length === 0;
+    if (expC) expC.disabled = docs.length === 0;
+
+    if (docs.length === 0) {
+      renderInitialPrompt(
+        `Tidak ditemukan dokumen untuk "${qRaw}"`,
+        'Periksa ejaan nama atau nomor paspor, atau ubah filter Jenis Dokumen / Tahun ke "Semua".'
+      );
+      return;
+    }
+
+    const sum = res.summary || {};
+    const sumSec = document.getElementById('lookup-summary-section');
+    const sumMeta = document.getElementById('lookup-summary-meta');
+    const sumGrid = document.getElementById('lookup-summary-grid');
+    const chipsEl = document.getElementById('lookup-passenger-chips');
+    const cntEl = document.getElementById('lookup-result-count');
+
+    const truncNote = res.truncated ? ` (menampilkan ${fmtNum(docs.length)} terbaru — persempit kata kunci)` : '';
+    if (sumSec) sumSec.hidden = false;
+    if (sumMeta) sumMeta.textContent = `Kata kunci: "${qRaw}" · ${fmtNum(sum.uniquePassengers || 0)} identitas · ${fmtNum(res.totalMatchedDocs || docs.length)} dokumen`;
+    if (cntEl) cntEl.textContent = `${fmtNum(res.totalMatchedDocs || docs.length)} dokumen ditemukan (CD: ${fmtNum(sum.cdCount || 0)} · PIBK: ${fmtNum(sum.pibkCount || 0)})${truncNote}`;
+
+    if (sumGrid) {
+      sumGrid.innerHTML = `
+        <div class="insight-card tone-info">
+          <span class="insight-tag">DOKUMEN DITEMUKAN</span>
+          <div class="insight-metric">${fmtNum(res.totalMatchedDocs || docs.length)}</div>
+          <div class="insight-title">${fmtNum(sum.uniquePassengers || 0)} identitas unik</div>
+          <div class="insight-detail">CD: ${fmtNum(sum.cdCount || 0)} dok · PIBK: ${fmtNum(sum.pibkCount || 0)} dok</div>
+        </div>
+        <div class="insight-card tone-positive">
+          <span class="insight-tag">TOTAL BAYAR TERCATAT</span>
+          <div class="insight-metric">${fmtIDR(sum.totalBayar || 0)}</div>
+          <div class="insight-title">${fmtIDRFull(sum.totalBayar || 0)}</div>
+          <div class="insight-detail">Akumulasi Total Bayar (PIBK PATOPS)</div>
+        </div>
+        <div class="insight-card tone-accent">
+          <span class="insight-tag">TOTAL NILAI PABEAN</span>
+          <div class="insight-metric">${fmtIDR(sum.totalCustoms || 0)}</div>
+          <div class="insight-title">${fmtNum(sum.totalItems || 0)} item barang</div>
+          <div class="insight-detail">${fmtIDRFull(sum.totalCustoms || 0)}</div>
+        </div>
+        <div class="insight-card tone-neutral">
+          <span class="insight-tag">ESTIMASI BEA MASUK</span>
+          <div class="insight-metric">${fmtIDR(sum.totalEstBm || 0)}</div>
+          <div class="insight-title">${fmtIDRFull(sum.totalEstBm || 0)}</div>
+          <div class="insight-detail">Berdasarkan Nilai Pabean × Tarif BM HS</div>
+        </div>
+      `;
+    }
+
+    const paxList = sum.passengerChips || [];
+    if (chipsEl) {
+      if (paxList.length > 1) {
+        chipsEl.hidden = false;
+        chipsEl.innerHTML = `
+          <span class="lookup-chips-label">Saring identitas:</span>
+          ${paxList.map(p => `
+            <button type="button" class="preset-pill lookup-pax-chip" data-pass="${esc(p.passport !== '-' ? p.passport : p.name)}">
+              ${esc(p.name)} · <span class="mono">${esc(p.passport)}</span> (${p.count})
+            </button>
+          `).join('')}
+        `;
+        chipsEl.querySelectorAll('.lookup-pax-chip').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const inp = document.getElementById('lookup-query');
+            if (inp) inp.value = btn.dataset.pass || '';
+            runLookupSearch();
+          });
+        });
+      } else {
+        chipsEl.hidden = true;
+        chipsEl.innerHTML = '';
+      }
+    }
+
+    renderLookupPage();
+  } catch (err) {
+    if (seq !== lookupState.reqSeq) return;
+    console.error('Gagal mencari data penumpang via Private API:', err);
+    if (!isInternalUnlocked()) return;
+    setDbStatus('Pencarian gagal', 'err');
+    renderInitialPrompt(
+      'Gagal melakukan pencarian',
+      err?.message || 'Periksa koneksi internet dan coba beberapa saat lagi.'
+    );
+  } finally {
+    if (seq === lookupState.reqSeq) {
+      lookupState.loading = false;
+      setLookupLoadingControls(false);
     }
   }
-
-  renderLookupPage();
 };
 
 const exportLookupResults = (fmt) => {
@@ -611,8 +544,8 @@ const exportLookupResults = (fmt) => {
     'Total Bayar (IDR)': d.totalBayar,
     'Total Nilai Pabean (IDR)': d.totalCustomsValue,
     'Estimasi BM (IDR)': d.totalEstBm,
-    'Jumlah Item': d.items.length,
-    'Ringkasan Barang': d.items.map(i => `${i.hsCode} ${i.desc} (${i.qty} ${i.unit})`).join('; '),
+    'Jumlah Item': (d.items || []).length,
+    'Ringkasan Barang': (d.items || []).map(i => `${i.hsCode} ${i.desc} (${i.qty} ${i.unit})`).join('; '),
   }));
 
   const ws = window.XLSX.utils.json_to_sheet(rows);
@@ -624,6 +557,8 @@ const exportLookupResults = (fmt) => {
 
 const clearLookupDom = () => {
   lookupState.results = [];
+  lookupState.metaLoaded = false;
+  lookupState.meta = null;
   const qEl = document.getElementById('lookup-query');
   if (qEl) qEl.value = '';
   const listEl = document.getElementById('lookup-results-list');
@@ -651,10 +586,12 @@ const syncGateVisibility = (unlocked = isInternalUnlocked(), loadIfUnlocked = fa
     workspace.hidden = !unlocked;
     workspace.style.display = unlocked ? '' : 'none';
   }
+  const userEl = document.getElementById('lookup-user-name');
+  if (userEl && unlocked) userEl.textContent = getInternalUsername();
   if (!unlocked) {
     clearLookupDom();
   } else if (loadIfUnlocked || document.getElementById('tab-lookup')?.classList.contains('active')) {
-    ensureDocsLoaded();
+    ensureMetaLoaded();
   }
 };
 
@@ -676,19 +613,18 @@ const wireLookupControls = () => {
     syncGateVisibility(unlocked, false);
   });
 
-  // Search & filters
+  // Search form submit (Enter or Cari Data button)
   document.getElementById('lookup-search-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     runLookupSearch();
   });
 
-  let debounceTimer = null;
-  document.getElementById('lookup-query')?.addEventListener('input', () => {
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(runLookupSearch, 200);
-  });
+  // Re-run search when filters change (only if user already entered a query >= 2 chars)
   ['lookup-field-mode', 'lookup-jenis', 'lookup-year'].forEach(id => {
-    document.getElementById(id)?.addEventListener('change', runLookupSearch);
+    document.getElementById(id)?.addEventListener('change', () => {
+      const q = (document.getElementById('lookup-query')?.value || '').trim();
+      if (q.length >= 2) runLookupSearch();
+    });
   });
 
   document.getElementById('lookup-export-xlsx')?.addEventListener('click', () => exportLookupResults('xlsx'));
