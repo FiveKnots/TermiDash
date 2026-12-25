@@ -641,8 +641,14 @@ const clearCommodityDom = () => {
 const applyCommodityGateUi = (unlocked = isInternalUnlocked()) => {
   const gate = document.getElementById('comm-gate');
   const workspace = document.getElementById('comm-workspace');
-  if (gate) gate.hidden = unlocked;
-  if (workspace) workspace.hidden = !unlocked;
+  if (gate) {
+    gate.hidden = unlocked;
+    gate.style.display = unlocked ? 'none' : '';
+  }
+  if (workspace) {
+    workspace.hidden = !unlocked;
+    workspace.style.display = unlocked ? '' : 'none';
+  }
   if (!unlocked) {
     clearCommodityDom();
   }

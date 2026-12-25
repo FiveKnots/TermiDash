@@ -591,8 +591,14 @@ const clearLookupDom = () => {
 const syncGateVisibility = (unlocked = isInternalUnlocked(), loadIfUnlocked = false) => {
   const gate = document.getElementById('lookup-gate');
   const workspace = document.getElementById('lookup-workspace');
-  if (gate) gate.hidden = unlocked;
-  if (workspace) workspace.hidden = !unlocked;
+  if (gate) {
+    gate.hidden = unlocked;
+    gate.style.display = unlocked ? 'none' : '';
+  }
+  if (workspace) {
+    workspace.hidden = !unlocked;
+    workspace.style.display = unlocked ? '' : 'none';
+  }
   if (!unlocked) {
     clearLookupDom();
   } else if (loadIfUnlocked || document.getElementById('tab-lookup')?.classList.contains('active')) {

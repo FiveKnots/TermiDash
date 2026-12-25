@@ -125,6 +125,10 @@ body {
   outline-offset: 2px;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .ui-icon,
 .tab-icon {
   flex-shrink: 0;
