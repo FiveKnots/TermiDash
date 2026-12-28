@@ -98,6 +98,105 @@ const buildColLookup = (row) => {
   };
 };
 
+export const IMEI_REKAM_HEADERS = [
+  'kodeKantor', 'nomorDokumen', 'tanggalDokumen', 'paspor', 'waktuRekam',
+  'qrCode', 'nipPetugas', 'namaPetugas', 'status', 'kodeKantorPeneliti',
+  'hkt1', 'hkt2', 'statusPenelitian',
+];
+
+export const IMEI_PENETAPAN_HEADERS = [
+  'Kode Kantor', 'Qr Code', 'Nomor Identitas', 'Nama Lengkap', 'Kode Negara',
+  'No Voyage', 'NIP Petugas', 'Nama Petugas', 'No Penyelesaian', 'Tanggal Penyelesaian',
+  'Waktu Kedatangan', 'Waktu Rekam', 'Waktu Penetapan', 'HS Code', 'Merk/Tipe HKT',
+  'Storage', 'RAM', 'Status Registrasi', 'FOB', 'Kode Kurs', 'NDPBM',
+  'Nilai Pembebasan (USD)', 'Jenis Pembebasan', 'Harga Penetapan Petugas (USD)',
+  'Harga Referensi (USD)', 'BM (Rp)', 'PPN (Rp)', 'PPh (Rp)', 'Total Pungutan (Rp)',
+];
+
+const isoToIdDate = (iso) => {
+  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return m ? `${m[3]}-${m[2]}-${m[1]}` : String(iso || '');
+};
+
+const blankDash = (v) => {
+  const s = String(v ?? '').trim();
+  return s === '-' ? '' : s;
+};
+
+/**
+ * Convert a normalized Rekam row back into the exact 13-column array expected
+ * by DATA REKAM IMEI in Google Sheets / ImeiApiProxy.gs.
+ */
+export const rekamRowToSheetArray = (r) => [
+  blankDash(r?.kodeKantor) || '050100',
+  blankDash(r?.noDok),
+  isoToIdDate(r?.dateStr),
+  blankDash(r?.paspor),
+  blankDash(r?.waktuRekam),
+  blankDash(r?.qrCode),
+  blankDash(r?.nipPetugas),
+  blankDash(r?.namaPetugas),
+  blankDash(r?.statusAwal),
+  blankDash(r?.kodeKantorPeneliti),
+  blankDash(r?.hkt1),
+  blankDash(r?.hkt2),
+  blankDash(r?.statusPenelitian),
+];
+
+/**
+ * Convert a normalized Penetapan row back into the exact 29-column array expected
+ * by DATA PENETAPAN REGIM in Google Sheets / ImeiApiProxy.gs.
+ */
+export const penetapanRowToSheetArray = (p) => [
+  blankDash(p?.kodeKantor) || '050100',
+  blankDash(p?.qrCode),
+  blankDash(p?.identitas),
+  blankDash(p?.nama),
+  blankDash(p?.kodeNegara),
+  blankDash(p?.noVoyage),
+  blankDash(p?.nipPetugas),
+  blankDash(p?.namaPetugas),
+  blankDash(p?.noPenyelesaian),
+  isoToIdDate(p?.dateStr),
+  blankDash(p?.waktuKedatangan),
+  blankDash(p?.waktuRekam),
+  blankDash(p?.waktuPenetapan),
+  blankDash(p?.hsCode) || '85171300',
+  blankDash(p?.merkTipe),
+  blankDash(p?.storage),
+  blankDash(p?.ram),
+  blankDash(p?.statusReg),
+  p?.fob ? Number(p.fob) : '',
+  blankDash(p?.kodeKurs) || 'USD',
+  p?.ndpbm ? Number(p.ndpbm) : '',
+  p?.nilaiPembebasanUsd ? Number(p.nilaiPembebasanUsd) : '',
+  blankDash(p?.jenisPembebasan),
+  p?.hargaPetugasUsd ? Number(p.hargaPetugasUsd) : '',
+  blankDash(p?.hargaRefStatus),
+  Number(p?.bm || 0),
+  Number(p?.ppn || 0),
+  Number(p?.pph || 0),
+  Number(p?.totalPungutan || 0),
+];
+
+/**
+ * Convert positional row arrays returned by ImeiApiProxy.gs fetch_bundle
+ * into header-keyed objects consumable by normalizeRekamRows/normalizePenetapanRows.
+ */
+export const sheetArraysToObjects = (headers, rows) => {
+  const out = [];
+  const hdrs = headers || [];
+  for (const arr of (rows || [])) {
+    if (!Array.isArray(arr)) continue;
+    const obj = {};
+    for (let i = 0; i < hdrs.length; i++) {
+      obj[hdrs[i]] = arr[i] !== undefined && arr[i] !== null ? arr[i] : '';
+    }
+    out.push(obj);
+  }
+  return out;
+};
+
 // ============================================================
 // SHEET TYPE AUTO-DETECTION & ROW NORMALIZATION
 // ============================================================

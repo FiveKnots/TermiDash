@@ -6,16 +6,25 @@
 // Protected by the shared internal auth gate (js/auth.js).
 // ============================================================
 import { fmtIDR, fmtIDRFull, fmtNum, fmtDateID, shiftDateStr } from '../utils.js';
-import { parseCsvAsync } from '../api.js?v=20261228b';
 import {
   isInternalUnlocked,
+  isImeiApiConfigured,
   getInternalUsername,
+  getImeiToken,
+  getCachedImeiMeta,
+  setCachedImeiMeta,
   setInternalUnlocked,
   onInternalAuthChange,
+  callImeiApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261228b';
+} from '../auth.js?v=20261228c';
 import {
+  IMEI_REKAM_HEADERS,
+  IMEI_PENETAPAN_HEADERS,
+  rekamRowToSheetArray,
+  penetapanRowToSheetArray,
+  sheetArraysToObjects,
   detectImeiSheetKind,
   normalizeRekamRows,
   normalizePenetapanRows,
@@ -24,10 +33,11 @@ import {
   saveImeiDatasetToDb,
   loadImeiDatasetFromDb,
   clearImeiDatasetFromDb,
-} from '../imeiParser.js?v=20261228b';
+} from '../imeiParser.js?v=20261228c';
 
-const ONLINE_IMEI_SHEET_ID = '1WAlYSrkoQHfy6fXXc3cWOIrb9Gf-BORkUP5h6SChcuc';
 const PAGE_SIZE = 20;
+const UPLOAD_CHUNK_ROWS = 5000;
+const FETCH_CHUNK_ROWS = 15000;
 
 const esc = (s) =>
   String(s ?? '')
@@ -40,9 +50,6 @@ const waitNextPaint = () => new Promise(resolve => {
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
   else setTimeout(resolve, 0);
 });
-
-const gvizCsvUrl = (sheetId, sheetName) =>
-  `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
 
 // ============================================================
 // HTML TEMPLATE
@@ -92,7 +99,7 @@ export const ImeiView = () => {
               </div>
               <div class="imei-drop-copy">
                 <p class="imei-drop-title">Seret &amp; lepas file Excel IMEI di sini, atau <strong>klik untuk memilih file</strong></p>
-                <p class="imei-drop-sub">Mendukung <code>.xlsx</code> / <code>.xls</code> / <code>.csv</code> (otomatis deteksi sheet <strong>DATA REKAM IMEI</strong> &amp; <strong>DATA PENETAPAN REGIM</strong>). Bisa pilih beberapa file harian/mingguan sekaligus — diproses 100% lokal di browser &amp; tersimpan di IndexedDB.</p>
+                <p class="imei-drop-sub">Mendukung <code>.xlsx</code> / <code>.xls</code> / <code>.csv</code> (otomatis deteksi sheet <strong>DATA REKAM IMEI</strong> &amp; <strong>DATA PENETAPAN REGIM</strong>). Data otomatis digabung tanpa duplikat ke <strong>TermiDash IMEI Live Database</strong> privat &amp; tersinkron di semua perangkat.</p>
               </div>
             </div>
 
@@ -104,8 +111,12 @@ export const ImeiView = () => {
                   <option value="replace">Ganti Semua Data (Replace)</option>
                 </select>
               </div>
+              <label class="imei-cloud-toggle" for="imei-cloud-save-toggle">
+                <input type="checkbox" id="imei-cloud-save-toggle" checked />
+                <span>Simpan permanen ke Google Sheet Live</span>
+              </label>
               <button type="button" class="btn btn-navy" id="imei-pick-file-btn">Pilih File Excel (.xlsx)</button>
-              <button type="button" class="btn btn-secondary" id="imei-load-online-btn">Muat dari Sheet Online</button>
+              <button type="button" class="btn btn-secondary" id="imei-sync-cloud-btn">Sinkron Live Database</button>
             </div>
           </div>
 
@@ -115,7 +126,7 @@ export const ImeiView = () => {
         <!-- LOADING STATE -->
         <section class="section-box td-loading-panel" id="imei-loading-state" role="status" aria-live="polite" hidden>
           <div class="td-loading-spinner" aria-hidden="true"></div>
-          <p class="td-loading-title" id="imei-loading-title">Memproses File Excel IMEI…</p>
+          <p class="td-loading-title" id="imei-loading-title">Memproses Data IMEI…</p>
           <p class="td-loading-sub" id="imei-loading-sub">Membaca sheet DATA REKAM IMEI &amp; DATA PENETAPAN REGIM serta menyusun analitik…</p>
           <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
           <div class="td-skel-grid" aria-hidden="true">
@@ -126,11 +137,11 @@ export const ImeiView = () => {
           </div>
         </section>
 
-        <!-- EMPTY PROMPT (shown before any Excel/online data is loaded) -->
+        <!-- EMPTY PROMPT (shown before any Excel/cloud data is loaded) -->
         <section class="section-box" id="imei-empty-state">
           <div class="lookup-empty-state">
             <p class="lookup-empty-title">Belum Ada Data Pendaftaran IMEI yang Dimuat</p>
-            <p class="lookup-empty-sub">Unggah file Excel periode harian, mingguan, atau bulanan melalui kotak di atas — atau klik <strong>Muat dari Sheet Online</strong> untuk langsung menelaah data IMEI terbaru.</p>
+            <p class="lookup-empty-sub">Unggah file Excel periode harian, mingguan, atau bulanan melalui kotak di atas — atau klik <strong>Sinkron Live Database</strong> untuk menarik data dari Google Sheet IMEI privat.</p>
           </div>
         </section>
 
@@ -388,7 +399,7 @@ const setLoadingUi = (loading, title = 'Memproses Data IMEI…', sub = 'Mohon tu
   if (empty) { empty.hidden = loading || hasData; empty.style.display = (loading || hasData) ? 'none' : ''; }
   if (content) { content.hidden = loading || !hasData; content.style.display = (loading || !hasData) ? 'none' : ''; }
 
-  ['imei-pick-file-btn', 'imei-load-online-btn', 'imei-apply-btn'].forEach(id => {
+  ['imei-pick-file-btn', 'imei-sync-cloud-btn', 'imei-apply-btn'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.disabled = loading;
   });
@@ -913,8 +924,196 @@ const renderImeiTable = () => {
 };
 
 // ============================================================
-// EXCEL / CSV UPLOAD & ONLINE SHEET LOADER
+// EXCEL / CSV UPLOAD & PRIVATE IMEI LIVE DATABASE SYNC
 // ============================================================
+
+const uploadToImeiCloud = async (incomingRekam, incomingPenetapan, mode, fileNames) => {
+  const rekamArrays = incomingRekam.map(rekamRowToSheetArray);
+  const penArrays = incomingPenetapan.map(penetapanRowToSheetArray);
+
+  const totalBatches =
+    Math.ceil(rekamArrays.length / UPLOAD_CHUNK_ROWS) +
+    Math.ceil(penArrays.length / UPLOAD_CHUNK_ROWS);
+
+  const titleEl = document.getElementById('imei-loading-title');
+  const subEl = document.getElementById('imei-loading-sub');
+  if (titleEl) titleEl.textContent = 'Menyimpan ke TermiDash IMEI Live Database…';
+  if (subEl) subEl.textContent = 'Membuka sesi upload aman ke Google Sheet privat…';
+  await waitNextPaint();
+
+  const startRes = await callImeiApi('upload_start', { mode, files: fileNames });
+  const uploadId = startRes.uploadId;
+
+  let sentBatches = 0;
+  for (let i = 0; i < rekamArrays.length; i += UPLOAD_CHUNK_ROWS) {
+    sentBatches++;
+    if (subEl) {
+      subEl.textContent = `Mengirim batch ${sentBatches}/${totalBatches} (DATA REKAM IMEI: ${fmtNum(Math.min(i + UPLOAD_CHUNK_ROWS, rekamArrays.length))}/${fmtNum(rekamArrays.length)} baris)…`;
+    }
+    await waitNextPaint();
+    await callImeiApi('upload_chunk', {
+      uploadId,
+      kind: 'rekam',
+      chunkIdx: Math.floor(i / UPLOAD_CHUNK_ROWS),
+      rows: rekamArrays.slice(i, i + UPLOAD_CHUNK_ROWS),
+    });
+  }
+
+  for (let i = 0; i < penArrays.length; i += UPLOAD_CHUNK_ROWS) {
+    sentBatches++;
+    if (subEl) {
+      subEl.textContent = `Mengirim batch ${sentBatches}/${totalBatches} (DATA PENETAPAN REGIM: ${fmtNum(Math.min(i + UPLOAD_CHUNK_ROWS, penArrays.length))}/${fmtNum(penArrays.length)} baris)…`;
+    }
+    await waitNextPaint();
+    await callImeiApi('upload_chunk', {
+      uploadId,
+      kind: 'penetapan',
+      chunkIdx: Math.floor(i / UPLOAD_CHUNK_ROWS),
+      rows: penArrays.slice(i, i + UPLOAD_CHUNK_ROWS),
+    });
+  }
+
+  if (subEl) {
+    subEl.textContent = 'Menggabungkan anti-duplikat di Google Sheet, menghitung REKAP & memperbarui Index Cepat…';
+  }
+  await waitNextPaint();
+
+  const commitRes = await callImeiApi('upload_commit', { uploadId });
+  if (commitRes.meta) setCachedImeiMeta(commitRes.meta);
+  return commitRes;
+};
+
+const syncFromImeiCloud = async (force = false, opts = {}) => {
+  if (!isInternalUnlocked()) return false;
+  const silent = Boolean(opts.silent);
+
+  if (!isImeiApiConfigured()) {
+    if (!silent) {
+      setFeedback(
+        'IMEI Private API belum ditautkan ke URL Web App Apps Script (IMEI_API_URL di js/auth.js). Anda tetap bisa unggah file .xlsx lokal sekarang; setelah URL Web App ditautkan, tombol Sinkron Live Database akan aktif.',
+        true
+      );
+    }
+    return false;
+  }
+
+  if (!getImeiToken()) {
+    if (!silent) {
+      setFeedback('Sesi cloud IMEI belum aktif. Klik "Kunci Halaman" lalu masuk kembali agar sinkronisasi Google Sheet IMEI aktif.', true);
+    }
+    return false;
+  }
+
+  if (!silent) setFeedback('');
+  setStatusBadge('Memeriksa IMEI Live Database…', 'is-loading');
+
+  try {
+    let meta = (!force && getCachedImeiMeta()) ? getCachedImeiMeta() : null;
+    if (!meta) {
+      meta = await callImeiApi('meta');
+      if (meta && meta.ok) setCachedImeiMeta(meta);
+    }
+
+    const hasLocal = imeiState.rekam.length > 0 || imeiState.penetapan.length > 0;
+    const localVer = String(imeiState.meta?.dataVersion || '');
+    const serverVer = String(meta?.dataVersion || '');
+
+    if (!force && hasLocal && localVer && serverVer && localVer === serverVer) {
+      updateHeaderSummary();
+      if (!silent) {
+        setFeedback(`Data sudah sinkron dengan TermiDash IMEI Live Database (versi ${serverVer} · ${fmtNum(imeiState.rekam.length)} Rekam · ${fmtNum(imeiState.penetapan.length)} Penetapan).`);
+      }
+      return true;
+    }
+
+    setLoadingUi(true, 'Menyinkronkan TermiDash IMEI Live Database…', 'Mengunduh Index Cepat terkompresi dari server privat…');
+    await waitNextPaint();
+    const subEl = document.getElementById('imei-loading-sub');
+
+    // Fetch DATA REKAM IMEI in chunks
+    let allRekamArr = [];
+    let offset = 0;
+    let hasMore = true;
+    let latestMeta = meta;
+    while (hasMore) {
+      if (!isInternalUnlocked()) return false;
+      const res = await callImeiApi('fetch_bundle', { part: 'rekam', offset, limit: FETCH_CHUNK_ROWS });
+      if (res.meta) latestMeta = res.meta;
+      if (Array.isArray(res.rows) && res.rows.length) {
+        allRekamArr = allRekamArr.concat(res.rows);
+      }
+      hasMore = Boolean(res.hasMore);
+      offset += (res.rows ? res.rows.length : 0);
+      if (subEl) {
+        subEl.textContent = `1/2 — Mengunduh DATA REKAM IMEI: ${fmtNum(allRekamArr.length)} / ${fmtNum(res.total || allRekamArr.length)} baris…`;
+      }
+      if (!res.rows || !res.rows.length) break;
+    }
+
+    // Fetch DATA PENETAPAN REGIM in chunks
+    let allPenArr = [];
+    offset = 0;
+    hasMore = true;
+    while (hasMore) {
+      if (!isInternalUnlocked()) return false;
+      const res = await callImeiApi('fetch_bundle', { part: 'penetapan', offset, limit: FETCH_CHUNK_ROWS });
+      if (res.meta) latestMeta = res.meta;
+      if (Array.isArray(res.rows) && res.rows.length) {
+        allPenArr = allPenArr.concat(res.rows);
+      }
+      hasMore = Boolean(res.hasMore);
+      offset += (res.rows ? res.rows.length : 0);
+      if (subEl) {
+        subEl.textContent = `2/2 — Mengunduh DATA PENETAPAN REGIM: ${fmtNum(allPenArr.length)} / ${fmtNum(res.total || allPenArr.length)} baris…`;
+      }
+      if (!res.rows || !res.rows.length) break;
+    }
+
+    if (!isInternalUnlocked()) return false;
+    if (subEl) subEl.textContent = 'Menyusun analitik & menyimpan cache IndexedDB di browser…';
+    await waitNextPaint();
+
+    const parsedRekam = normalizeRekamRows(sheetArraysToObjects(IMEI_REKAM_HEADERS, allRekamArr));
+    const parsedPen = normalizePenetapanRows(sheetArraysToObjects(IMEI_PENETAPAN_HEADERS, allPenArr));
+
+    imeiState.rekam = parsedRekam;
+    imeiState.penetapan = parsedPen;
+    imeiState.meta = {
+      source: 'IMEI Live Database',
+      dataVersion: latestMeta?.dataVersion || serverVer || '1',
+      updatedAt: latestMeta?.updatedAt || new Date().toISOString(),
+    };
+    if (latestMeta) setCachedImeiMeta(latestMeta);
+
+    try {
+      await saveImeiDatasetToDb({
+        rekam: imeiState.rekam,
+        penetapan: imeiState.penetapan,
+        meta: imeiState.meta,
+      });
+    } catch (_) {}
+
+    setLoadingUi(false);
+    updateHeaderSummary();
+    applyImeiPreset('all');
+
+    if (!opts.silentFeedback) {
+      setFeedback(
+        `Sinkronisasi Live Database berhasil (v${imeiState.meta.dataVersion}): ` +
+        `${fmtNum(imeiState.rekam.length)} Rekam IMEI & ${fmtNum(imeiState.penetapan.length)} Penetapan REGIM.`
+      );
+    }
+    return true;
+  } catch (err) {
+    console.error('Gagal sinkronisasi IMEI Live Database:', err);
+    setLoadingUi(false);
+    updateHeaderSummary();
+    if (!silent) {
+      setFeedback(`Gagal sinkronisasi Live Database: ${err?.message || err}`, true);
+    }
+    return false;
+  }
+};
 
 const handleUploadedFiles = async (fileList) => {
   const files = Array.from(fileList || []);
@@ -925,6 +1124,7 @@ const handleUploadedFiles = async (fileList) => {
   }
 
   const mode = document.getElementById('imei-upload-mode')?.value || 'merge';
+  const wantCloudSave = document.getElementById('imei-cloud-save-toggle')?.checked !== false;
   setFeedback('');
   setStatusBadge('Memproses file Excel…', 'is-loading');
   setLoadingUi(true, `Membaca ${files.length} file Excel IMEI…`, 'Mendeteksi sheet DATA REKAM IMEI & DATA PENETAPAN REGIM secara otomatis…');
@@ -969,6 +1169,7 @@ const handleUploadedFiles = async (fileList) => {
       return;
     }
 
+    // Local merge immediately for instant feedback & IndexedDB resilience
     const merged = mergeImeiDatasets(
       { rekam: imeiState.rekam, penetapan: imeiState.penetapan },
       { rekam: incomingRekam, penetapan: incomingPenetapan },
@@ -979,6 +1180,7 @@ const handleUploadedFiles = async (fileList) => {
     imeiState.penetapan = merged.penetapan;
     imeiState.meta = {
       source: 'Excel Lokal',
+      dataVersion: imeiState.meta?.dataVersion || '',
       updatedAt: new Date().toISOString(),
       files: files.map(f => f.name),
     };
@@ -993,84 +1195,82 @@ const handleUploadedFiles = async (fileList) => {
       console.warn('IndexedDB save skipped:', dbErr);
     }
 
+    // Cloud permanent merge into TermiDash IMEI Live Database (when configured & enabled)
+    let cloudMsg = '';
+    let cloudErrMsg = '';
+    if (wantCloudSave && isImeiApiConfigured() && getImeiToken()) {
+      try {
+        const commitRes = await uploadToImeiCloud(
+          incomingRekam,
+          incomingPenetapan,
+          mode,
+          files.map(f => f.name)
+        );
+        const st = commitRes.stats || {};
+        const cm = commitRes.meta || {};
+        imeiState.meta = {
+          source: 'IMEI Live Database',
+          dataVersion: cm.dataVersion || '',
+          updatedAt: cm.updatedAt || new Date().toISOString(),
+          files: files.map(f => f.name),
+        };
+
+        // If the Google Sheet already held additional periods not yet in local IndexedDB, pull full merged bundle
+        const cloudHasMoreRows =
+          (Number(cm.rekamCount || 0) > imeiState.rekam.length) ||
+          (Number(cm.penetapanCount || 0) > imeiState.penetapan.length);
+
+        if (cloudHasMoreRows) {
+          await syncFromImeiCloud(true, { silentFeedback: true });
+        } else {
+          try {
+            await saveImeiDatasetToDb({
+              rekam: imeiState.rekam,
+              penetapan: imeiState.penetapan,
+              meta: imeiState.meta,
+            });
+          } catch (_) {}
+        }
+
+        cloudMsg =
+          `Tersimpan permanen ke TermiDash IMEI Live Database (v${cm.dataVersion || '1'}): ` +
+          `+${fmtNum(st.rekamAdded || 0)} rekam baru` +
+          (st.rekamUpdated ? ` (${fmtNum(st.rekamUpdated)} diperbarui)` : '') +
+          `, +${fmtNum(st.penetapanAdded || 0)} penetapan baru` +
+          (st.penetapanUpdated ? ` (${fmtNum(st.penetapanUpdated)} diperbarui)` : '') +
+          ` · Total sheet: ${fmtNum(st.rekamTotal ?? imeiState.rekam.length)} Rekam & ${fmtNum(st.penetapanTotal ?? imeiState.penetapan.length)} Penetapan.`;
+      } catch (cloudErr) {
+        console.error('Upload ke Google Sheet IMEI gagal:', cloudErr);
+        cloudErrMsg = `Data tersimpan lokal di browser, tetapi gagal sinkron ke Google Sheet Live: ${cloudErr?.message || cloudErr}`;
+      }
+    }
+
     setLoadingUi(false);
     updateHeaderSummary();
     applyImeiPreset('all');
 
-    const modeLabel = mode === 'replace' ? 'Diganti' : 'Digabung (anti-duplikat)';
-    setFeedback(
-      `${modeLabel}: +${fmtNum(merged.stats.rekamAdded)} rekam baru` +
-      (merged.stats.rekamUpdated ? ` (${fmtNum(merged.stats.rekamUpdated)} diperbarui)` : '') +
-      `, +${fmtNum(merged.stats.penetapanAdded)} penetapan baru` +
-      (merged.stats.penetapanUpdated ? ` (${fmtNum(merged.stats.penetapanUpdated)} diperbarui)` : '') +
-      `. Sumber: ${detectedSheets.join(' · ')}`
-    );
+    if (cloudMsg) {
+      setFeedback(`${cloudMsg} Sumber: ${detectedSheets.join(' · ')}`);
+    } else if (cloudErrMsg) {
+      setFeedback(cloudErrMsg, true);
+    } else {
+      const modeLabel = mode === 'replace' ? 'Diganti (Lokal)' : 'Digabung lokal (anti-duplikat)';
+      const cloudHint = wantCloudSave && !isImeiApiConfigured()
+        ? ' · Catatan: URL Web App IMEI (IMEI_API_URL) belum ditautkan sehingga baru tersimpan di browser ini.'
+        : '';
+      setFeedback(
+        `${modeLabel}: +${fmtNum(merged.stats.rekamAdded)} rekam baru` +
+        (merged.stats.rekamUpdated ? ` (${fmtNum(merged.stats.rekamUpdated)} diperbarui)` : '') +
+        `, +${fmtNum(merged.stats.penetapanAdded)} penetapan baru` +
+        (merged.stats.penetapanUpdated ? ` (${fmtNum(merged.stats.penetapanUpdated)} diperbarui)` : '') +
+        `. Sumber: ${detectedSheets.join(' · ')}${cloudHint}`
+      );
+    }
   } catch (err) {
     console.error('Gagal membaca file Excel IMEI:', err);
     setLoadingUi(false);
     updateHeaderSummary();
     setFeedback(`Gagal membaca file: ${err?.message || err}`, true);
-  }
-};
-
-const loadFromOnlineSheet = async () => {
-  if (!isInternalUnlocked()) return;
-  const mode = document.getElementById('imei-upload-mode')?.value || 'replace';
-  setFeedback('');
-  setStatusBadge('Mengunduh Sheet Online…', 'is-loading');
-  setLoadingUi(true, 'Mengunduh Data IMEI dari Sheet Online…', 'Menarik tab DATA REKAM IMEI & DATA PENETAPAN REGIM…');
-  await waitNextPaint();
-
-  try {
-    const subEl = document.getElementById('imei-loading-sub');
-    if (subEl) subEl.textContent = '1/2 — Mengunduh DATA REKAM IMEI…';
-    const r1 = await fetch(gvizCsvUrl(ONLINE_IMEI_SHEET_ID, 'DATA REKAM IMEI'));
-    if (!r1.ok) throw new Error(`Gagal memuat DATA REKAM IMEI (HTTP ${r1.status})`);
-    const rawRekam = await parseCsvAsync(await r1.text(), ({ rows }) => {
-      if (subEl && rows > 0) subEl.textContent = `1/2 — Memproses ${fmtNum(rows)} baris DATA REKAM IMEI…`;
-    });
-
-    if (subEl) subEl.textContent = '2/2 — Mengunduh DATA PENETAPAN REGIM…';
-    const r2 = await fetch(gvizCsvUrl(ONLINE_IMEI_SHEET_ID, 'DATA PENETAPAN REGIM'));
-    if (!r2.ok) throw new Error(`Gagal memuat DATA PENETAPAN REGIM (HTTP ${r2.status})`);
-    const rawPen = await parseCsvAsync(await r2.text(), ({ rows }) => {
-      if (subEl && rows > 0) subEl.textContent = `2/2 — Memproses ${fmtNum(rows)} baris DATA PENETAPAN REGIM…`;
-    });
-
-    if (!isInternalUnlocked()) return;
-    const incomingRekam = normalizeRekamRows(rawRekam);
-    const incomingPenetapan = normalizePenetapanRows(rawPen);
-
-    const merged = mergeImeiDatasets(
-      { rekam: imeiState.rekam, penetapan: imeiState.penetapan },
-      { rekam: incomingRekam, penetapan: incomingPenetapan },
-      mode
-    );
-
-    imeiState.rekam = merged.rekam;
-    imeiState.penetapan = merged.penetapan;
-    imeiState.meta = {
-      source: 'Sheet Online',
-      updatedAt: new Date().toISOString(),
-    };
-
-    try {
-      await saveImeiDatasetToDb({
-        rekam: imeiState.rekam,
-        penetapan: imeiState.penetapan,
-        meta: imeiState.meta,
-      });
-    } catch (_) {}
-
-    setLoadingUi(false);
-    updateHeaderSummary();
-    applyImeiPreset('all');
-    setFeedback(`Berhasil memuat Sheet Online: ${fmtNum(imeiState.rekam.length)} Rekam IMEI & ${fmtNum(imeiState.penetapan.length)} Penetapan REGIM tersimpan di browser.`);
-  } catch (err) {
-    console.error('Gagal memuat Sheet Online IMEI:', err);
-    setLoadingUi(false);
-    updateHeaderSummary();
-    setFeedback(`Gagal memuat Sheet Online: ${err?.message || err}. Anda tetap dapat mengunggah file .xlsx langsung secara lokal.`, true);
   }
 };
 
@@ -1189,6 +1389,7 @@ const clearImeiDom = () => {
   imeiState.filteredRekam = [];
   imeiState.filteredPenetapan = [];
   imeiState.analytics = null;
+  imeiState.syncedOnce = false;
   const tbody = document.getElementById('imei-detail-tbody');
   if (tbody) tbody.innerHTML = '';
   const ins = document.getElementById('imei-insights-grid');
@@ -1198,31 +1399,37 @@ const clearImeiDom = () => {
 
 const hydrateFromIndexedDb = async () => {
   if (!isInternalUnlocked()) return;
-  if (imeiState.hydrated) {
+  if (!imeiState.hydrated) {
+    setLoadingUi(true, 'Memeriksa Penyimpanan Lokal IMEI…', 'Memuat dataset yang tersimpan di browser Anda…');
+    await waitNextPaint();
+    const saved = await loadImeiDatasetFromDb();
+    imeiState.hydrated = true;
+
+    if (saved && (saved.rekam?.length || saved.penetapan?.length)) {
+      imeiState.rekam = saved.rekam || [];
+      imeiState.penetapan = saved.penetapan || [];
+      imeiState.meta = saved.meta || { source: 'Excel Lokal' };
+      setLoadingUi(false);
+      updateHeaderSummary();
+      applyImeiPreset('all');
+    } else {
+      setLoadingUi(false);
+      updateHeaderSummary();
+    }
+  } else {
     setLoadingUi(false);
     updateHeaderSummary();
     if (imeiState.rekam.length || imeiState.penetapan.length) {
       if (!imeiState.analytics) applyImeiPreset('all');
       else renderImeiDashboard();
     }
-    return;
   }
 
-  setLoadingUi(true, 'Memeriksa Penyimpanan Lokal IMEI…', 'Memuat dataset Excel yang tersimpan di browser Anda…');
-  await waitNextPaint();
-  const saved = await loadImeiDatasetFromDb();
-  imeiState.hydrated = true;
-
-  if (saved && (saved.rekam?.length || saved.penetapan?.length)) {
-    imeiState.rekam = saved.rekam || [];
-    imeiState.penetapan = saved.penetapan || [];
-    imeiState.meta = saved.meta || { source: 'Excel Lokal' };
-    setLoadingUi(false);
-    updateHeaderSummary();
-    applyImeiPreset('all');
-  } else {
-    setLoadingUi(false);
-    updateHeaderSummary();
+  // Auto-sync version check with private TermiDash IMEI Live Database once per session
+  if (!imeiState.syncedOnce && isImeiApiConfigured() && getImeiToken()) {
+    imeiState.syncedOnce = true;
+    const hasLocal = imeiState.rekam.length > 0 || imeiState.penetapan.length > 0;
+    await syncFromImeiCloud(false, { silent: hasLocal });
   }
 };
 
@@ -1293,17 +1500,18 @@ const wireImeiControls = () => {
     if (dtFiles?.length) handleUploadedFiles(dtFiles);
   });
 
-  document.getElementById('imei-load-online-btn')?.addEventListener('click', loadFromOnlineSheet);
+  document.getElementById('imei-sync-cloud-btn')?.addEventListener('click', () => syncFromImeiCloud(true));
 
   document.getElementById('imei-clear-btn')?.addEventListener('click', async () => {
     await clearImeiDatasetFromDb();
     imeiState.rekam = [];
     imeiState.penetapan = [];
     imeiState.meta = null;
+    imeiState.syncedOnce = false;
     clearImeiDom();
     setLoadingUi(false);
     updateHeaderSummary();
-    setFeedback('Data lokal IMEI berhasil dihapus dari browser.');
+    setFeedback('Cache lokal IMEI di browser berhasil dihapus (data di Google Sheet Live tetap aman).');
   });
 
   // Presets & Filters

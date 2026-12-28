@@ -1,13 +1,13 @@
 import { Header } from './components/Header.js';
-import { Navigation, initNavigation } from './components/Navigation.js?v=20261228b';
+import { Navigation, initNavigation } from './components/Navigation.js?v=20261228c';
 import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js?v=20261228';
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
-import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261228b';
-import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261228b';
-import { ImeiView, initImei, openImeiView } from './views/ImeiView.js?v=20261228b';
-import { fetchGoogleSheetsData } from './api.js?v=20261228b';
+import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261228c';
+import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261228c';
+import { ImeiView, initImei, openImeiView } from './views/ImeiView.js?v=20261228c';
+import { fetchGoogleSheetsData } from './api.js?v=20261228c';
 import { parseRows, today } from './utils.js';
 
 // ============================================================

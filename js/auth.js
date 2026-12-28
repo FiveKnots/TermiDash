@@ -12,15 +12,28 @@
  */
 export const COMMODITY_API_URL = 'https://script.google.com/macros/s/AKfycbzajMp7rnllb1ey7Po8R22SmbvENWWPBMCqOnl4a11VekYp2Twi6PgsYiR6SPliD8z_/exec';
 
+/**
+ * Paste deployed Google Apps Script Web App URL for TermiDash IMEI Live Database here:
+ * Example: 'https://script.google.com/macros/s/AKfycb.../exec'
+ * See apps-script-imei/README.md for deployment steps.
+ */
+export const IMEI_API_URL = '';
+
 const SESSION_STORAGE_KEY = 'termidash_api_session_v2';
 const listeners = new Set();
 let cachedApiMeta = null;
+let cachedImeiMeta = null;
 
 export const getCachedApiMeta = () => cachedApiMeta;
 export const setCachedApiMeta = (meta) => { cachedApiMeta = meta || null; };
+export const getCachedImeiMeta = () => cachedImeiMeta;
+export const setCachedImeiMeta = (meta) => { cachedImeiMeta = meta || null; };
 
 export const isApiConfigured = () =>
   typeof COMMODITY_API_URL === 'string' && COMMODITY_API_URL.trim().startsWith('https://');
+
+export const isImeiApiConfigured = () =>
+  typeof IMEI_API_URL === 'string' && IMEI_API_URL.trim().startsWith('https://');
 
 export const getInternalSession = () => {
   try {
@@ -31,6 +44,7 @@ export const getInternalSession = () => {
     if (parsed.expiresAt && Date.now() >= Number(parsed.expiresAt)) {
       sessionStorage.removeItem(SESSION_STORAGE_KEY);
       cachedApiMeta = null;
+      cachedImeiMeta = null;
       return null;
     }
     return parsed;
@@ -43,6 +57,8 @@ export const isInternalUnlocked = () => Boolean(getInternalSession());
 
 export const getInternalUsername = () => getInternalSession()?.username || 'PabeanTerminal';
 
+export const getImeiToken = () => getInternalSession()?.imeiToken || '';
+
 const notifyAuthListeners = (unlocked, reason = '') => {
   listeners.forEach(fn => {
     try { fn(Boolean(unlocked), reason); } catch (_) {}
@@ -54,6 +70,7 @@ export const setInternalSession = (sessionObj) => {
     if (sessionObj && sessionObj.token) {
       sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
         token: sessionObj.token,
+        imeiToken: sessionObj.imeiToken || '',
         username: sessionObj.username || 'PabeanTerminal',
         expiresAt: sessionObj.expiresAt || (Date.now() + 8 * 3600 * 1000),
       }));
@@ -63,11 +80,13 @@ export const setInternalSession = (sessionObj) => {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
   } catch (_) {}
   cachedApiMeta = null;
+  cachedImeiMeta = null;
   notifyAuthListeners(false, '');
 };
 
 export const clearInternalSession = (reason = '') => {
   cachedApiMeta = null;
+  cachedImeiMeta = null;
   try {
     sessionStorage.removeItem(SESSION_STORAGE_KEY);
   } catch (_) {}
@@ -82,8 +101,52 @@ export const onInternalAuthChange = (cb) => {
   listeners.add(cb);
 };
 
+const postAppsScriptJson = async (url, body, serviceLabel) => {
+  let resp;
+  try {
+    resp = await fetch(url.trim(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body),
+      redirect: 'follow',
+    });
+  } catch (_) {
+    const err = new Error(`Gagal terhubung ke server ${serviceLabel}. Periksa koneksi internet atau deployment Apps Script.`);
+    err.code = 'NETWORK_ERROR';
+    throw err;
+  }
+
+  if (!resp.ok) {
+    const err = new Error(`Server ${serviceLabel} merespons HTTP ${resp.status}. Pastikan Web App di-deploy dengan "Who has access: Anyone".`);
+    err.code = 'HTTP_ERROR';
+    throw err;
+  }
+
+  let data;
+  try {
+    data = await resp.json();
+  } catch (_) {
+    const err = new Error(`Respons server ${serviceLabel} tidak valid. Pastikan URL Web App berakhiran /exec dan deployment sudah aktif.`);
+    err.code = 'INVALID_JSON';
+    throw err;
+  }
+
+  if (!data || data.ok !== true) {
+    const msg = (data && data.error) ? data.error : `Permintaan ${serviceLabel} ditolak oleh server.`;
+    const code = (data && data.code) ? data.code : 'API_ERROR';
+    if (code === 'UNAUTHORIZED') {
+      clearInternalSession(msg);
+    }
+    const err = new Error(msg);
+    err.code = code;
+    throw err;
+  }
+
+  return data;
+};
+
 /**
- * POST JSON to the Google Apps Script Web App using Content-Type: text/plain
+ * POST JSON to the Commodity Google Apps Script Web App using Content-Type: text/plain
  * so browsers treat it as a CORS simple request (no OPTIONS preflight).
  */
 export const callCommodityApi = async (action, params = {}, opts = {}) => {
@@ -105,47 +168,37 @@ export const callCommodityApi = async (action, params = {}, opts = {}) => {
     body.token = session.token;
   }
 
-  let resp;
-  try {
-    resp = await fetch(COMMODITY_API_URL.trim(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(body),
-      redirect: 'follow',
-    });
-  } catch (_) {
-    const err = new Error('Gagal terhubung ke server Private API Proxy. Periksa koneksi internet atau deployment Apps Script.');
-    err.code = 'NETWORK_ERROR';
+  return postAppsScriptJson(COMMODITY_API_URL, body, 'Private API Proxy');
+};
+
+/**
+ * POST JSON to the IMEI Live Database Google Apps Script Web App (Private API + Chunked Upload).
+ */
+export const callImeiApi = async (action, params = {}, opts = {}) => {
+  if (!isImeiApiConfigured()) {
+    const err = new Error('IMEI Private API belum dikonfigurasi. Deploy Web App apps-script-imei lalu masukkan URL /exec ke IMEI_API_URL di js/auth.js.');
+    err.code = 'IMEI_API_NOT_CONFIGURED';
     throw err;
   }
 
-  if (!resp.ok) {
-    const err = new Error(`Server API merespons HTTP ${resp.status}. Pastikan Web App di-deploy dengan "Who has access: Anyone".`);
-    err.code = 'HTTP_ERROR';
-    throw err;
-  }
-
-  let data;
-  try {
-    data = await resp.json();
-  } catch (_) {
-    const err = new Error('Respons server API tidak valid. Pastikan URL Web App berakhiran /exec dan deployment sudah aktif.');
-    err.code = 'INVALID_JSON';
-    throw err;
-  }
-
-  if (!data || data.ok !== true) {
-    const msg = (data && data.error) ? data.error : 'Permintaan API ditolak oleh server.';
-    const code = (data && data.code) ? data.code : 'API_ERROR';
-    if (code === 'UNAUTHORIZED') {
-      clearInternalSession(msg);
+  const body = { action, ...params };
+  if (!opts.anonymous) {
+    const session = getInternalSession();
+    if (!session || !session.token) {
+      clearInternalSession('Sesi tidak aktif. Silakan masuk kembali.');
+      const err = new Error('Sesi tidak aktif. Silakan masuk kembali.');
+      err.code = 'UNAUTHORIZED';
+      throw err;
     }
-    const err = new Error(msg);
-    err.code = code;
-    throw err;
+    if (!session.imeiToken) {
+      const err = new Error('Sesi cloud IMEI belum aktif. Klik "Kunci Halaman" lalu masuk kembali agar sinkronisasi Google Sheet IMEI aktif.');
+      err.code = 'IMEI_TOKEN_MISSING';
+      throw err;
+    }
+    body.token = session.imeiToken;
   }
 
-  return data;
+  return postAppsScriptJson(IMEI_API_URL, body, 'IMEI Private API');
 };
 
 export const loginInternalApi = async (username, password) => {
@@ -156,10 +209,22 @@ export const loginInternalApi = async (username, password) => {
     err.code = 'INVALID_CREDENTIALS';
     throw err;
   }
-  const res = await callCommodityApi('login', { username: u, password: p }, { anonymous: true });
+
+  const commodityPromise = callCommodityApi('login', { username: u, password: p }, { anonymous: true });
+  const imeiPromise = isImeiApiConfigured()
+    ? callImeiApi('login', { username: u, password: p }, { anonymous: true }).catch((err) => {
+      console.warn('IMEI API login dilewati:', err?.message || err);
+      return null;
+    })
+    : Promise.resolve(null);
+
+  const [res, imeiRes] = await Promise.all([commodityPromise, imeiPromise]);
   if (res.meta && res.meta.ok) setCachedApiMeta(res.meta);
+  if (imeiRes && imeiRes.meta && imeiRes.meta.ok) setCachedImeiMeta(imeiRes.meta);
+
   setInternalSession({
     token: res.token,
+    imeiToken: imeiRes && imeiRes.token ? imeiRes.token : '',
     username: res.username || u,
     expiresAt: res.expiresAt,
   });
