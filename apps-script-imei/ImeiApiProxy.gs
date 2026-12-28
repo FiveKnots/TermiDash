@@ -136,6 +136,7 @@ function doGet() {
     version: 3,
     sharded: Boolean(manifest),
     summaryIndex: Boolean(props.getProperty('IMEI_SUMMARY_FILE_ID')),
+    absenPdtt: true,
     months: monthList.length,
     dataVersion: manifest ? String(manifest.dataVersion || '0') : '0',
     status: 'ready'
@@ -2134,14 +2135,25 @@ function tdiHandleAbsenPdtt_(req) {
   }
 
   var meta = tdiBuildMetaFromManifest_(manifest);
+  var allMonthKeys = Object.keys(manifest.months).sort();
+  var rekamMinDate = '', rekamMaxDate = '';
+  for (var rm = 0; rm < allMonthKeys.length; rm++) {
+    var rInfo = manifest.months[allMonthKeys[rm]];
+    if (Number(rInfo.rekamCount || 0) > 0) {
+      if (rInfo.minDate && (!rekamMinDate || rInfo.minDate < rekamMinDate)) rekamMinDate = rInfo.minDate;
+      if (rInfo.maxDate && (!rekamMaxDate || rInfo.maxDate > rekamMaxDate)) rekamMaxDate = rInfo.maxDate;
+    }
+  }
+  var effMin = rekamMinDate || meta.minDate;
+  var effMax = rekamMaxDate || meta.maxDate;
+
   var preset = String(req.preset || 'week').toLowerCase();
-  var range = tdiResolvePdttRange_(preset, req.dateFrom, req.dateTo, meta.minDate, meta.maxDate);
+  var range = tdiResolvePdttRange_(preset, req.dateFrom, req.dateTo, effMin, effMax);
   var from = range.from;
   var to = range.to;
   var scanFrom = from ? tdiShiftIso_(from, -1) : '';
   var scanTo = to ? tdiShiftIso_(to, 1) : '';
 
-  var allMonthKeys = Object.keys(manifest.months).sort();
   var matchingMonths = allMonthKeys.filter(function (ym) {
     var info = manifest.months[ym];
     if (scanFrom && info.maxDate && info.maxDate < scanFrom) return false;
@@ -2161,7 +2173,7 @@ function tdiHandleAbsenPdtt_(req) {
     var shard = tdiReadDriveGzipById_(info.fileId);
     if (!shard) continue;
 
-    var rList = shard.rekam || [];
+    var rList = shard.rekamRows || shard.rekam || [];
     for (var i = 0; i < rList.length; i++) {
       var r = rList[i];
       var nip = tdiCleanStr_(r[6]);
@@ -2206,8 +2218,8 @@ function tdiHandleAbsenPdtt_(req) {
 
     // Fallback nama petugas dari DATA PENETAPAN REGIM jika ada NIP tanpa nama di rekam
     var missingKeys = Object.keys(missingNameNips);
-    if (missingKeys.length > 0 && shard.penetapan && shard.penetapan.length > 0) {
-      var pList = shard.penetapan;
+    var pList = shard.penetapanRows || shard.penetapan || [];
+    if (missingKeys.length > 0 && pList.length > 0) {
       for (var pi = 0; pi < pList.length; pi++) {
         var pNip = tdiCleanStr_(pList[pi][6]);
         if (pNip && missingNameNips[pNip] && !nameByNip[pNip]) {

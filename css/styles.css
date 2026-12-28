@@ -2541,6 +2541,11 @@ input[type="date"].filter-input::-webkit-date-and-time-value {
   max-width: 440px;
 }
 
+.pdtt-empty-box {
+  text-align: center;
+  padding: 44px 20px;
+}
+
 .pdtt-kpi-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-bottom: 14px;

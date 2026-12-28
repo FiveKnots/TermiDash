@@ -83,7 +83,7 @@ export const AbsenPdttView = () => {
       })}
 
       <!-- PROTECTED WORKSPACE -->
-      <div id="pdtt-workspace" hidden>
+      <div id="pdtt-workspace" hidden style="display:none;">
 
         <!-- TOP SESSION & EXPORT TOOLBAR -->
         <section class="section-box pdtt-toolbar-box" aria-label="Kontrol dan ekspor Absen PDTT">
@@ -156,7 +156,7 @@ export const AbsenPdttView = () => {
         </div>
 
         <!-- EMPTY / ERROR STATE -->
-        <div id="pdtt-empty" class="section-box empty-state" hidden style="display:none;">
+        <div id="pdtt-empty" class="section-box pdtt-empty-box" hidden style="display:none;">
           <p id="pdtt-empty-title" class="empty-title">Belum Ada Data Shift PDTT</p>
           <p id="pdtt-empty-sub" class="empty-sub">Pilih rentang tanggal lain atau unggah data IMEI terbaru pada tab Data IMEI.</p>
         </div>
@@ -372,12 +372,15 @@ const getSortedFilteredOfficers = () => {
 
 const renderPdttReport = () => {
   const resp = pdttState.data;
-  if (!resp || resp.empty || !Array.isArray(resp.dates) || resp.dates.length === 0) {
+  if (!resp || resp.empty || !Array.isArray(resp.dates) || resp.dates.length === 0 || !Array.isArray(resp.officers) || resp.officers.length === 0) {
     setExportButtonsEnabled(false);
+    const periodHint = resp?.range?.from && resp?.range?.to
+      ? ` pada periode ${fmtPeriodLabel(resp.range.from, resp.range.to)}`
+      : '';
     setEmptyUI(
       true,
       'Belum Ada Data Shift pada Periode Ini',
-      'Tidak ditemukan catatan waktu rekam petugas pada rentang tanggal yang dipilih. Coba pilih periode lain atau muat ulang data.'
+      `Tidak ditemukan catatan waktu rekam petugas${periodHint}. Coba pilih rentang tanggal lain atau klik Muat Ulang.`
     );
     return;
   }
@@ -1176,10 +1179,10 @@ const exportPdttPdf = () => {
 
 const syncAuthUI = (reason = '') => {
   const unlocked = isInternalUnlocked();
-  const gate = document.getElementById('pdtt-auth-gate');
+  const gate = document.getElementById('pdtt-gate');
   const workspace = document.getElementById('pdtt-workspace');
 
-  setElVisible(gate, !unlocked, 'flex');
+  setElVisible(gate, !unlocked, '');
   setElVisible(workspace, unlocked, 'block');
 
   const userEl = document.getElementById('pdtt-user-name');
@@ -1189,9 +1192,18 @@ const syncAuthUI = (reason = '') => {
     pdttState.data = null;
     pdttState.viewOfficers = [];
     pdttState.hasLoadedOnce = false;
+    pdttState.loading = false;
+    setLoadingUI(false);
+    setEmptyUI(false);
+    setElVisible(document.getElementById('pdtt-content'), false);
+    setExportButtonsEnabled(false);
+    const mt = document.getElementById('pdtt-matrix-tbody');
+    if (mt) mt.innerHTML = '';
+    const dt = document.getElementById('pdtt-daily-tbody');
+    if (dt) dt.innerHTML = '';
     setStatusBadge('Terkunci', '');
     if (reason) {
-      const errEl = document.getElementById('pdtt-auth-error');
+      const errEl = document.getElementById('pdtt-login-error');
       if (errEl) {
         errEl.textContent = reason;
         errEl.hidden = false;
@@ -1212,16 +1224,13 @@ export const initAbsenPdtt = () => {
   if (pdttState.initialized) return;
   pdttState.initialized = true;
 
-  wireAccessGate('pdtt', () => {
-    syncAuthUI();
-    fetchAbsenPdtt(true);
-  });
+  wireAccessGate('pdtt');
 
   onInternalAuthChange((unlocked, reason) => {
     syncAuthUI(reason);
     const activeTab = document.getElementById('tab-pdtt')?.classList.contains('active');
     if (unlocked && activeTab && !pdttState.hasLoadedOnce && !pdttState.loading) {
-      fetchAbsenPdtt(true);
+      fetchAbsenPdtt(false);
     }
   });
 
