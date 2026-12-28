@@ -24,6 +24,20 @@ const esc = (s) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
+const EYE_ICON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+
+const renderTruncatedDesc = (text, meta = '') => {
+  const raw = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '—';
+  if (raw.length <= 25) return `<span class="comm-desc-short">${esc(raw)}</span>`;
+  return `
+    <span class="comm-desc-cell">
+      <span class="comm-desc-short">${esc(raw.slice(0, 25))}…</span>
+      <button type="button" class="comm-desc-eye-btn" data-full-desc="${esc(raw)}" data-desc-meta="${esc(meta)}" aria-label="Lihat uraian lengkap" title="Lihat uraian lengkap">${EYE_ICON_SVG}</button>
+    </span>
+  `;
+};
+
 export const CommodityView = () => {
   return `
     <div id="tab-commodity" class="tab-panel">
@@ -215,6 +229,24 @@ export const CommodityView = () => {
       </section>
 
       </div>
+      </div>
+
+      <!-- FULL DESCRIPTION POPUP MODAL -->
+      <div id="comm-desc-modal" class="comm-desc-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="comm-desc-modal-title" hidden style="display:none;">
+        <div class="comm-desc-modal-card">
+          <div class="comm-desc-modal-head">
+            <div>
+              <h3 class="comm-desc-modal-title" id="comm-desc-modal-title">Uraian Barang Lengkap</h3>
+              <p class="comm-desc-modal-meta mono" id="comm-desc-modal-meta"></p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="comm-desc-modal-close" aria-label="Tutup popup">Tutup</button>
+          </div>
+          <div class="comm-desc-modal-body" id="comm-desc-modal-body"></div>
+          <div class="comm-desc-modal-foot">
+            <span id="comm-desc-copy-status" class="copy-feedback"></span>
+            <button type="button" class="btn btn-secondary btn-sm" id="comm-desc-modal-copy">Salin Teks</button>
+          </div>
+        </div>
       </div>
     </div>
   `;
@@ -441,7 +473,7 @@ const renderCommodityTables = (data) => {
           <td class="mono">${esc(item.passport)}</td>
           <td><span class="doc-badge" style="${badgeStyle}">${freq}×</span></td>
           <td><span class="loc-pill">${esc(item.route)}</span></td>
-          <td>${esc(item.desc)}</td>
+          <td>${renderTruncatedDesc(item.desc, `${item.passengerName || '-'} · ${item.passport || '-'} · ${item.route || '-'}`)}</td>
           <td class="num" style="font-weight:700;">${fmtNum(item.qty)}</td>
           <td>${esc(item.unit)}</td>
         </tr>
@@ -470,7 +502,7 @@ const renderCommodityTables = (data) => {
         <td><span class="doc-badge badge-${esc(item.jenis)}">${esc(item.jenis)}</span></td>
         <td class="mono">${esc(item.noDok)}</td>
         <td class="mono">${esc(item.hsCode)}</td>
-        <td>${esc(item.desc)}</td>
+        <td>${renderTruncatedDesc(item.desc, `${item.jenis || ''} ${item.noDok || ''} · HS ${item.hsCode || '-'}`.trim())}</td>
         <td class="num">${fmtIDRFull(item.customsValue)}</td>
         <td class="num">${item.exemptionUsd > 0 ? '$' + fmtNum(item.exemptionUsd) : '—'}</td>
         <td class="num">${item.bmTariff}%</td>
@@ -741,6 +773,53 @@ const wireCommodityControls = () => {
     commState.profPage = 1;
     commState.itemPage = 1;
     fetchCommodityView({ usePreset: Boolean(commState.activePreset), logAudit: true, fullLoader: true, force: true });
+  });
+
+  // Full description popup modal (delegated for eye buttons across pagination)
+  const modalEl = document.getElementById('comm-desc-modal');
+  const modalBody = document.getElementById('comm-desc-modal-body');
+  const modalMeta = document.getElementById('comm-desc-modal-meta');
+  const copyStatus = document.getElementById('comm-desc-copy-status');
+
+  const openDescModal = (fullText, metaText) => {
+    if (!modalEl) return;
+    if (modalBody) modalBody.textContent = fullText || '';
+    if (modalMeta) modalMeta.textContent = metaText || '';
+    if (copyStatus) copyStatus.textContent = '';
+    modalEl.hidden = false;
+    modalEl.style.display = 'flex';
+    document.getElementById('comm-desc-modal-close')?.focus();
+  };
+
+  const closeDescModal = () => {
+    if (!modalEl) return;
+    modalEl.hidden = true;
+    modalEl.style.display = 'none';
+  };
+
+  document.getElementById('tab-commodity')?.addEventListener('click', (e) => {
+    const eyeBtn = e.target.closest('.comm-desc-eye-btn');
+    if (!eyeBtn) return;
+    openDescModal(eyeBtn.getAttribute('data-full-desc') || '', eyeBtn.getAttribute('data-desc-meta') || '');
+  });
+
+  document.getElementById('comm-desc-modal-close')?.addEventListener('click', closeDescModal);
+  modalEl?.addEventListener('click', (e) => {
+    if (e.target === modalEl) closeDescModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modalEl && !modalEl.hidden) closeDescModal();
+  });
+
+  document.getElementById('comm-desc-modal-copy')?.addEventListener('click', async () => {
+    const txt = modalBody?.textContent || '';
+    if (!txt) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      if (copyStatus) copyStatus.textContent = 'Tersalin!';
+    } catch (_) {
+      if (copyStatus) copyStatus.textContent = 'Gagal menyalin';
+    }
   });
 };
 
