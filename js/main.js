@@ -6,7 +6,7 @@ import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
 import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261228d';
 import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261228d';
-import { ImeiView, initImei, openImeiView } from './views/ImeiView.js?v=20261228d';
+import { ImeiView, initImei, openImeiView } from './views/ImeiView.js?v=20261228e';
 import { fetchGoogleSheetsData } from './api.js?v=20261228d';
 import { parseRows, today } from './utils.js';
 

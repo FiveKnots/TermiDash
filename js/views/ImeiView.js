@@ -38,6 +38,64 @@ import {
 const PAGE_SIZE = 20;
 const UPLOAD_CHUNK_ROWS = 5000;
 const FETCH_CHUNK_ROWS = 15000;
+const ADMIN_UPDATE_SALT = 'td_imei_upd_v1';
+const ADMIN_UPDATE_HASH = '562067ca453d9e4d4655df2171e20128c5bd317fc057328d1024d1b926115fd0';
+
+const sha256Hex = async (text) => {
+  const bytes = new TextEncoder().encode(String(text));
+  if (globalThis.crypto && globalThis.crypto.subtle) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  // Pure-JS SHA-256 fallback for non-secure contexts
+  const K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const bitLen = bytes.length * 8;
+  const padLen = (((bytes.length + 9 + 63) >> 6) << 6);
+  const buf = new Uint8Array(padLen);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(padLen - 4, bitLen >>> 0, false);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  const W = new Uint32Array(64);
+  for (let i = 0; i < padLen; i += 64) {
+    for (let t = 0; t < 16; t++) W[t] = dv.getUint32(i + t * 4, false);
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(W[t - 15], 7) ^ rotr(W[t - 15], 18) ^ (W[t - 15] >>> 3);
+      const s1 = rotr(W[t - 2], 17) ^ rotr(W[t - 2], 19) ^ (W[t - 2] >>> 10);
+      W[t] = (W[t - 16] + s0 + W[t - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[t] + W[t]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+  }
+  return H.map(v => v.toString(16).padStart(8, '0')).join('');
+};
+
+const verifyAdminUpdatePassword = async (input) => {
+  const digest = await sha256Hex(`${ADMIN_UPDATE_SALT}::${String(input || '').trim()}`);
+  return digest === ADMIN_UPDATE_HASH;
+};
 
 const esc = (s) =>
   String(s ?? '')
@@ -71,52 +129,87 @@ export const ImeiView = () => {
       <!-- PROTECTED WORKSPACE -->
       <div id="imei-workspace" hidden>
 
-        <!-- EXCEL UPLOAD & DATASET CONTROL BAR -->
-        <section class="section-box imei-upload-section" aria-label="Unggah file Excel data IMEI">
-          <div class="filters-top-row" style="margin-bottom:12px;">
+        <!-- DATASET CONTROL BAR & ADMIN-ONLY UPLOAD PANEL -->
+        <section class="section-box imei-upload-section" aria-label="Kontrol dan update data IMEI">
+          <div class="filters-top-row imei-toolbar-row">
             <div class="lookup-session-meta">
               <span id="imei-status-badge" class="live-badge">Belum ada data lokal</span>
               <span class="lookup-user-pill">User: <strong id="imei-user-name">PabeanTerminal</strong></span>
               <span id="imei-period-pill" class="lookup-user-pill" hidden></span>
             </div>
             <div class="quick-export-group">
+              <button type="button" class="btn btn-navy btn-sm" id="imei-admin-toggle-btn" title="Khusus Admin: Update data IMEI via file Excel">UPDATE</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="imei-sync-cloud-btn">Sinkron</button>
               <button type="button" class="btn btn-secondary btn-sm" id="imei-export-xlsx" disabled>Excel</button>
               <button type="button" class="btn btn-secondary btn-sm" id="imei-export-csv" disabled>CSV</button>
-              <button type="button" class="btn btn-ghost btn-sm" id="imei-clear-btn" disabled>Hapus Lokal</button>
               <button type="button" class="btn btn-ghost btn-sm" id="imei-logout-btn">Kunci Halaman</button>
             </div>
           </div>
 
-          <div class="imei-upload-grid">
-            <div class="imei-dropzone" id="imei-dropzone" role="button" tabindex="0" aria-label="Unggah file Excel data pendaftaran IMEI">
-              <input type="file" id="imei-file-input" accept=".xlsx,.xls,.csv" multiple hidden />
-              <div class="imei-drop-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                  <polyline points="17 8 12 3 7 8"/>
-                  <line x1="12" y1="3" x2="12" y2="15"/>
-                </svg>
+          <!-- ADMIN PASSWORD PROMPT (hidden until UPDATE clicked) -->
+          <div id="imei-admin-prompt" class="imei-admin-prompt" hidden style="display:none;">
+            <form id="imei-admin-form" class="imei-admin-form" autocomplete="off" novalidate>
+              <div class="imei-admin-prompt-copy">
+                <p class="imei-admin-prompt-title">Verifikasi Admin — Update Data IMEI</p>
+                <p class="imei-admin-prompt-sub">Masukkan password admin untuk membuka kotak unggah file Excel &amp; pembaruan Google Sheet Live.</p>
               </div>
-              <div class="imei-drop-copy">
-                <p class="imei-drop-title">Seret &amp; lepas file Excel IMEI di sini, atau <strong>klik untuk memilih file</strong></p>
-                <p class="imei-drop-sub">Mendukung <code>.xlsx</code> / <code>.xls</code> / <code>.csv</code> (otomatis deteksi sheet <strong>DATA REKAM IMEI</strong> &amp; <strong>DATA PENETAPAN REGIM</strong>). Data otomatis digabung tanpa duplikat ke <strong>TermiDash IMEI Live Database</strong> privat &amp; tersinkron di semua perangkat.</p>
+              <div class="imei-admin-form-controls">
+                <div class="password-input-wrap imei-admin-pass-wrap">
+                  <input type="password" id="imei-admin-password" class="filter-input" placeholder="Masukkan password update…" autocomplete="off" required />
+                  <button type="button" class="password-toggle-btn" id="imei-admin-toggle-pass" aria-label="Tampilkan atau sembunyikan password admin" title="Tampilkan password">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+                      <circle cx="12" cy="12" r="3"/>
+                    </svg>
+                  </button>
+                </div>
+                <button type="submit" class="btn btn-navy btn-sm" id="imei-admin-submit-btn">Buka Kotak Upload</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="imei-admin-cancel-btn">Batal</button>
+              </div>
+              <p id="imei-admin-error" class="lookup-error" role="alert" hidden></p>
+            </form>
+          </div>
+
+          <!-- ADMIN UPLOAD BOX (hidden until admin password verified) -->
+          <div id="imei-admin-panel" class="imei-admin-panel" hidden style="display:none;">
+            <div class="imei-admin-panel-head">
+              <span class="imei-admin-badge">Mode Admin Update Aktif</span>
+              <div class="quick-export-group">
+                <button type="button" class="btn btn-ghost btn-sm" id="imei-clear-btn" disabled>Hapus Cache Lokal</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="imei-admin-lock-btn">Kunci &amp; Tutup Update</button>
               </div>
             </div>
 
-            <div class="imei-upload-controls">
-              <div class="filter-group">
-                <label for="imei-upload-mode">MODE UPLOAD PERIODE</label>
-                <select id="imei-upload-mode" class="filter-input">
-                  <option value="merge">Gabung Periode (Merge tanpa duplikat)</option>
-                  <option value="replace">Ganti Semua Data (Replace)</option>
-                </select>
+            <div class="imei-upload-grid">
+              <div class="imei-dropzone" id="imei-dropzone" role="button" tabindex="0" aria-label="Unggah file Excel data pendaftaran IMEI">
+                <input type="file" id="imei-file-input" accept=".xlsx,.xls,.csv" multiple hidden />
+                <div class="imei-drop-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                    <polyline points="17 8 12 3 7 8"/>
+                    <line x1="12" y1="3" x2="12" y2="15"/>
+                  </svg>
+                </div>
+                <div class="imei-drop-copy">
+                  <p class="imei-drop-title">Seret &amp; lepas file Excel IMEI di sini, atau <strong>klik untuk memilih file</strong></p>
+                  <p class="imei-drop-sub">Mendukung <code>.xlsx</code> / <code>.xls</code> / <code>.csv</code> (otomatis deteksi sheet <strong>DATA REKAM IMEI</strong> &amp; <strong>DATA PENETAPAN REGIM</strong>). Data otomatis digabung tanpa duplikat ke <strong>TermiDash IMEI Live Database</strong> privat &amp; tersinkron di semua perangkat.</p>
+                </div>
               </div>
-              <label class="imei-cloud-toggle" for="imei-cloud-save-toggle">
-                <input type="checkbox" id="imei-cloud-save-toggle" checked />
-                <span>Simpan permanen ke Google Sheet Live</span>
-              </label>
-              <button type="button" class="btn btn-navy" id="imei-pick-file-btn">Pilih File Excel (.xlsx)</button>
-              <button type="button" class="btn btn-secondary" id="imei-sync-cloud-btn">Sinkron Live Database</button>
+
+              <div class="imei-upload-controls">
+                <div class="filter-group">
+                  <label for="imei-upload-mode">MODE UPLOAD PERIODE</label>
+                  <select id="imei-upload-mode" class="filter-input">
+                    <option value="merge">Gabung Periode (Merge tanpa duplikat)</option>
+                    <option value="replace">Ganti Semua Data (Replace)</option>
+                  </select>
+                </div>
+                <label class="imei-cloud-toggle" for="imei-cloud-save-toggle">
+                  <input type="checkbox" id="imei-cloud-save-toggle" checked />
+                  <span>Simpan permanen ke Google Sheet Live</span>
+                </label>
+                <button type="button" class="btn btn-navy" id="imei-pick-file-btn">Pilih File Excel (.xlsx)</button>
+              </div>
             </div>
           </div>
 
@@ -141,7 +234,7 @@ export const ImeiView = () => {
         <section class="section-box" id="imei-empty-state">
           <div class="lookup-empty-state">
             <p class="lookup-empty-title">Belum Ada Data Pendaftaran IMEI yang Dimuat</p>
-            <p class="lookup-empty-sub">Unggah file Excel periode harian, mingguan, atau bulanan melalui kotak di atas — atau klik <strong>Sinkron Live Database</strong> untuk menarik data dari Google Sheet IMEI privat.</p>
+            <p class="lookup-empty-sub">Klik <strong>Sinkron</strong> di atas untuk memuat data terbaru dari <strong>TermiDash IMEI Live Database</strong> — atau klik <strong>UPDATE</strong> (khusus Admin) untuk mengunggah file Excel periode baru.</p>
           </div>
         </section>
 
@@ -325,6 +418,9 @@ const imeiState = {
   wired: false,
   hydrated: false,
   loading: false,
+  adminUnlocked: false,
+  adminPromptOpen: false,
+  adminPanelOpen: false,
   rekam: [],
   penetapan: [],
   filteredRekam: [],
@@ -1384,12 +1480,46 @@ const exportImeiFiltered = (fmt) => {
 // GATE SYNC, HYDRATION & EVENT WIRING
 // ============================================================
 
+const syncAdminUploadUi = () => {
+  const promptEl = document.getElementById('imei-admin-prompt');
+  const panelEl = document.getElementById('imei-admin-panel');
+  const btnEl = document.getElementById('imei-admin-toggle-btn');
+
+  const showPrompt = !imeiState.adminUnlocked && imeiState.adminPromptOpen;
+  const showPanel = imeiState.adminUnlocked && imeiState.adminPanelOpen;
+
+  if (promptEl) {
+    promptEl.hidden = !showPrompt;
+    promptEl.style.display = showPrompt ? '' : 'none';
+  }
+  if (panelEl) {
+    panelEl.hidden = !showPanel;
+    panelEl.style.display = showPanel ? '' : 'none';
+  }
+  if (btnEl) {
+    btnEl.textContent = showPanel ? 'TUTUP UPDATE' : 'UPDATE';
+    btnEl.setAttribute('aria-expanded', String(showPrompt || showPanel));
+  }
+};
+
+const lockAdminUpdate = () => {
+  imeiState.adminUnlocked = false;
+  imeiState.adminPromptOpen = false;
+  imeiState.adminPanelOpen = false;
+  const passEl = document.getElementById('imei-admin-password');
+  const errEl = document.getElementById('imei-admin-error');
+  if (passEl) { passEl.value = ''; passEl.type = 'password'; }
+  if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+  syncAdminUploadUi();
+};
+
 const clearImeiDom = () => {
   destroyCharts();
   imeiState.filteredRekam = [];
   imeiState.filteredPenetapan = [];
   imeiState.analytics = null;
   imeiState.syncedOnce = false;
+  lockAdminUpdate();
   const tbody = document.getElementById('imei-detail-tbody');
   if (tbody) tbody.innerHTML = '';
   const ins = document.getElementById('imei-insights-grid');
@@ -1449,6 +1579,7 @@ const applyImeiGateUi = (unlocked = isInternalUnlocked(), hydrateNow = false) =>
   if (!unlocked) {
     clearImeiDom();
   } else if (hydrateNow || document.getElementById('tab-imei')?.classList.contains('active')) {
+    syncAdminUploadUi();
     hydrateFromIndexedDb();
   }
 };
@@ -1467,11 +1598,69 @@ const wireImeiControls = () => {
     applyImeiGateUi(unlocked, false);
   });
 
-  // File picker & drag-and-drop
+  // Admin UPDATE gate & collapsible upload box
+  document.getElementById('imei-admin-toggle-btn')?.addEventListener('click', () => {
+    if (imeiState.adminUnlocked) {
+      imeiState.adminPanelOpen = !imeiState.adminPanelOpen;
+      syncAdminUploadUi();
+      return;
+    }
+    imeiState.adminPromptOpen = !imeiState.adminPromptOpen;
+    const errEl = document.getElementById('imei-admin-error');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    syncAdminUploadUi();
+    if (imeiState.adminPromptOpen) {
+      document.getElementById('imei-admin-password')?.focus();
+    }
+  });
+
+  document.getElementById('imei-admin-cancel-btn')?.addEventListener('click', () => {
+    imeiState.adminPromptOpen = false;
+    const passEl = document.getElementById('imei-admin-password');
+    const errEl = document.getElementById('imei-admin-error');
+    if (passEl) { passEl.value = ''; passEl.type = 'password'; }
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    syncAdminUploadUi();
+  });
+
+  document.getElementById('imei-admin-toggle-pass')?.addEventListener('click', () => {
+    const passEl = document.getElementById('imei-admin-password');
+    if (!passEl) return;
+    passEl.type = passEl.type === 'password' ? 'text' : 'password';
+  });
+
+  document.getElementById('imei-admin-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const passEl = document.getElementById('imei-admin-password');
+    const errEl = document.getElementById('imei-admin-error');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+
+    const ok = await verifyAdminUpdatePassword(passEl?.value || '');
+    if (ok) {
+      if (passEl) { passEl.value = ''; passEl.type = 'password'; }
+      imeiState.adminUnlocked = true;
+      imeiState.adminPromptOpen = false;
+      imeiState.adminPanelOpen = true;
+      syncAdminUploadUi();
+    } else {
+      if (errEl) {
+        errEl.textContent = 'Password admin update tidak sesuai. Silakan periksa kembali.';
+        errEl.hidden = false;
+      }
+      passEl?.focus();
+      passEl?.select();
+    }
+  });
+
+  document.getElementById('imei-admin-lock-btn')?.addEventListener('click', () => {
+    lockAdminUpdate();
+  });
+
+  // File picker & drag-and-drop (admin-only)
   const fileInput = document.getElementById('imei-file-input');
   const dropzone = document.getElementById('imei-dropzone');
   const openPicker = () => {
-    if (imeiState.loading || !fileInput) return;
+    if (!imeiState.adminUnlocked || imeiState.loading || !fileInput) return;
     fileInput.value = '';
     fileInput.click();
   };
@@ -1481,12 +1670,15 @@ const wireImeiControls = () => {
   dropzone?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPicker(); }
   });
-  fileInput?.addEventListener('change', (e) => handleUploadedFiles(e.target.files));
+  fileInput?.addEventListener('change', (e) => {
+    if (!imeiState.adminUnlocked) return;
+    handleUploadedFiles(e.target.files);
+  });
 
   ['dragenter', 'dragover'].forEach(ev => {
     dropzone?.addEventListener(ev, (e) => {
       e.preventDefault();
-      dropzone.classList.add('is-dragover');
+      if (imeiState.adminUnlocked) dropzone.classList.add('is-dragover');
     });
   });
   ['dragleave', 'drop'].forEach(ev => {
@@ -1496,6 +1688,7 @@ const wireImeiControls = () => {
     });
   });
   dropzone?.addEventListener('drop', (e) => {
+    if (!imeiState.adminUnlocked) return;
     const dtFiles = e.dataTransfer?.files;
     if (dtFiles?.length) handleUploadedFiles(dtFiles);
   });
@@ -1508,7 +1701,14 @@ const wireImeiControls = () => {
     imeiState.penetapan = [];
     imeiState.meta = null;
     imeiState.syncedOnce = false;
-    clearImeiDom();
+    destroyCharts();
+    imeiState.filteredRekam = [];
+    imeiState.filteredPenetapan = [];
+    imeiState.analytics = null;
+    const tbody = document.getElementById('imei-detail-tbody');
+    if (tbody) tbody.innerHTML = '';
+    const ins = document.getElementById('imei-insights-grid');
+    if (ins) ins.innerHTML = '';
     setLoadingUi(false);
     updateHeaderSummary();
     setFeedback('Cache lokal IMEI di browser berhasil dihapus (data di Google Sheet Live tetap aman).');

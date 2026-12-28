@@ -2318,6 +2318,77 @@ input[type="date"].filter-input::-webkit-date-and-time-value {
   color: var(--red);
 }
 
+.imei-toolbar-row {
+  margin-bottom: 0;
+}
+
+.imei-admin-prompt {
+  margin-top: 12px;
+  padding: 14px 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+}
+
+.imei-admin-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.imei-admin-prompt-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.imei-admin-prompt-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+.imei-admin-form-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.imei-admin-pass-wrap {
+  flex: 1 1 240px;
+  max-width: 340px;
+}
+
+.imei-admin-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.imei-admin-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.imei-admin-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 /* ============================================================
    RESPONSIVE BREAKPOINTS (Tablet & Mobile-First Ergonomics)
    ============================================================ */
@@ -2536,6 +2607,9 @@ html, body {
   .imei-upload-grid { grid-template-columns: 1fr; gap: 10px; }
   .imei-dropzone { padding: 14px 12px; align-items: flex-start; gap: 10px; }
   .imei-upload-controls .btn { min-height: 42px; }
+  .imei-admin-prompt { padding: 12px; }
+  .imei-admin-pass-wrap { max-width: 100%; width: 100%; }
+  .imei-admin-form-controls .btn { flex: 1; min-height: 40px; }
 
   /* Pagination & Table Controls */
   .table-controls { width: 100%; }
