@@ -27,13 +27,13 @@ export const DashboardView = () => {
       <section class="filters-bar" aria-label="Filter dan ekspor cepat">
         <div class="filters-top-row">
           <div class="preset-pills" id="dash-preset-pills">
-            <button type="button" class="preset-pill active" data-preset="today">Hari Terakhir</button>
+            <button type="button" class="preset-pill" data-preset="today">Hari Terakhir</button>
             <button type="button" class="preset-pill" data-preset="7d">7 Hari</button>
             <button type="button" class="preset-pill" data-preset="30d">30 Hari</button>
             <button type="button" class="preset-pill" data-preset="month">Bulan Terakhir</button>
             <button type="button" class="preset-pill" data-preset="smt1">SMT 1</button>
             <button type="button" class="preset-pill" data-preset="smt2">SMT 2</button>
-            <button type="button" class="preset-pill" data-preset="ytd">YTD 2026</button>
+            <button type="button" class="preset-pill active" data-preset="ytd">YTD 2026</button>
           </div>
           <div class="quick-export-group">
             <button type="button" class="btn btn-primary btn-sm" id="dash-quick-pdf">PDF Eksekutif</button>

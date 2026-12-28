@@ -1,6 +1,6 @@
 import { Header } from './components/Header.js';
 import { Navigation, initNavigation } from './components/Navigation.js';
-import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js';
+import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js?v=20261228';
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
@@ -145,13 +145,14 @@ const loadData = (rows, label) => {
 
   setStatus(label, 'ok');
 
-  // Set default date range to latest available date ("Hari Terakhir")
+  // Set default date range to YTD (earliest date in dataset through latest date)
   const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
+  const firstDate = dates[0] || today();
   const latestDate = dates[dates.length - 1] || today();
   const dateFromEl = document.getElementById('date-from');
   const dateToEl = document.getElementById('date-to');
 
-  if (dateFromEl) dateFromEl.value = latestDate;
+  if (dateFromEl) dateFromEl.value = firstDate;
   if (dateToEl) dateToEl.value = latestDate;
 
   const emptyState = document.getElementById('empty-state');
@@ -215,10 +216,11 @@ const initApp = async () => {
         if (emptyState) emptyState.classList.remove('visible');
 
         const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
+        const firstDate = dates[0] || today();
         const latestDate = dates[dates.length - 1] || today();
         const dateFromEl = document.getElementById('date-from');
         const dateToEl = document.getElementById('date-to');
-        if (dateFromEl) dateFromEl.value = latestDate;
+        if (dateFromEl) dateFromEl.value = firstDate;
         if (dateToEl) dateToEl.value = latestDate;
 
         initDashboard(appState);
