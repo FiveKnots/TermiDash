@@ -15,7 +15,7 @@ import {
   callCommodityApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261225h';
+} from '../auth.js?v=20261228b';
 
 const PAGE_SIZE = 15;
 

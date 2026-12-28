@@ -1,12 +1,13 @@
 import { Header } from './components/Header.js';
-import { Navigation, initNavigation } from './components/Navigation.js';
+import { Navigation, initNavigation } from './components/Navigation.js?v=20261228b';
 import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js?v=20261228';
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
-import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261225h';
-import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261225h';
-import { fetchGoogleSheetsData } from './api.js?v=20261225f';
+import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261228b';
+import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261228b';
+import { ImeiView, initImei, openImeiView } from './views/ImeiView.js?v=20261228b';
+import { fetchGoogleSheetsData } from './api.js?v=20261228b';
 import { parseRows, today } from './utils.js';
 
 // ============================================================
@@ -65,6 +66,9 @@ const applyTheme = (theme) => {
   if (typeof appState.reloadCommodityIfActive === 'function') {
     appState.reloadCommodityIfActive();
   }
+  if (typeof appState.reloadImeiIfActive === 'function') {
+    appState.reloadImeiIfActive();
+  }
 };
 
 const initTheme = () => {
@@ -99,6 +103,7 @@ const renderApp = () => {
       ${KnowledgeView()}
       ${CommodityView()}
       ${PassengerLookupView()}
+      ${ImeiView()}
 
       <!-- Empty State -->
       <div id="empty-state" class="empty-state visible">
@@ -178,12 +183,15 @@ const initApp = async () => {
       loadCommodityData();
     } else if (targetTab === 'lookup') {
       openPassengerLookup();
+    } else if (targetTab === 'imei') {
+      openImeiView();
     }
   });
 
   initKnowledge();
   initCommodity(appState);
   initPassengerLookup();
+  initImei(appState);
 
   const loadingOverlay = document.getElementById('loading-overlay');
   if (loadingOverlay) loadingOverlay.classList.add('visible');

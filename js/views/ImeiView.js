@@ -1,0 +1,1369 @@
+// ============================================================
+// DATA IMEI VIEW — Manual Period Excel Upload + Executive Analytics
+// Supports multi-sheet .xlsx/.xls/.csv uploads (DATA REKAM IMEI &
+// DATA PENETAPAN REGIM), merge/dedup across daily/weekly/monthly
+// periods, browser IndexedDB persistence, and QR-deduped revenue.
+// Protected by the shared internal auth gate (js/auth.js).
+// ============================================================
+import { fmtIDR, fmtIDRFull, fmtNum, fmtDateID, shiftDateStr } from '../utils.js';
+import { parseCsvAsync } from '../api.js?v=20261228b';
+import {
+  isInternalUnlocked,
+  getInternalUsername,
+  setInternalUnlocked,
+  onInternalAuthChange,
+  renderAccessGate,
+  wireAccessGate,
+} from '../auth.js?v=20261228b';
+import {
+  detectImeiSheetKind,
+  normalizeRekamRows,
+  normalizePenetapanRows,
+  mergeImeiDatasets,
+  computeImeiAnalytics,
+  saveImeiDatasetToDb,
+  loadImeiDatasetFromDb,
+  clearImeiDatasetFromDb,
+} from '../imeiParser.js?v=20261228b';
+
+const ONLINE_IMEI_SHEET_ID = '1WAlYSrkoQHfy6fXXc3cWOIrb9Gf-BORkUP5h6SChcuc';
+const PAGE_SIZE = 20;
+
+const esc = (s) =>
+  String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+const waitNextPaint = () => new Promise(resolve => {
+  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(resolve, 0));
+  else setTimeout(resolve, 0);
+});
+
+const gvizCsvUrl = (sheetId, sheetName) =>
+  `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
+
+// ============================================================
+// HTML TEMPLATE
+// ============================================================
+
+export const ImeiView = () => {
+  return `
+    <div id="tab-imei" class="tab-panel">
+
+      <!-- AUTH GATE (shared with Commodity & Cari Penumpang) -->
+      ${renderAccessGate({
+        prefix: 'imei',
+        title: 'Akses Terbatas — Data Pendaftaran IMEI',
+        desc: 'Halaman ini mengelola data pendaftaran IMEI (DATA REKAM IMEI &amp; DATA PENETAPAN REGIM) yang memuat nomor paspor, nama penumpang, dan petugas pemeriksa. Masuk dengan akun internal untuk melanjutkan.',
+        buttonLabel: 'Buka Halaman Data IMEI',
+        ariaLabel: 'Autentikasi Akses Data IMEI',
+      })}
+
+      <!-- PROTECTED WORKSPACE -->
+      <div id="imei-workspace" hidden>
+
+        <!-- EXCEL UPLOAD & DATASET CONTROL BAR -->
+        <section class="section-box imei-upload-section" aria-label="Unggah file Excel data IMEI">
+          <div class="filters-top-row" style="margin-bottom:12px;">
+            <div class="lookup-session-meta">
+              <span id="imei-status-badge" class="live-badge">Belum ada data lokal</span>
+              <span class="lookup-user-pill">User: <strong id="imei-user-name">PabeanTerminal</strong></span>
+              <span id="imei-period-pill" class="lookup-user-pill" hidden></span>
+            </div>
+            <div class="quick-export-group">
+              <button type="button" class="btn btn-secondary btn-sm" id="imei-export-xlsx" disabled>Excel</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="imei-export-csv" disabled>CSV</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="imei-clear-btn" disabled>Hapus Lokal</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="imei-logout-btn">Kunci Halaman</button>
+            </div>
+          </div>
+
+          <div class="imei-upload-grid">
+            <div class="imei-dropzone" id="imei-dropzone" role="button" tabindex="0" aria-label="Unggah file Excel data pendaftaran IMEI">
+              <input type="file" id="imei-file-input" accept=".xlsx,.xls,.csv" multiple hidden />
+              <div class="imei-drop-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="17 8 12 3 7 8"/>
+                  <line x1="12" y1="3" x2="12" y2="15"/>
+                </svg>
+              </div>
+              <div class="imei-drop-copy">
+                <p class="imei-drop-title">Seret &amp; lepas file Excel IMEI di sini, atau <strong>klik untuk memilih file</strong></p>
+                <p class="imei-drop-sub">Mendukung <code>.xlsx</code> / <code>.xls</code> / <code>.csv</code> (otomatis deteksi sheet <strong>DATA REKAM IMEI</strong> &amp; <strong>DATA PENETAPAN REGIM</strong>). Bisa pilih beberapa file harian/mingguan sekaligus — diproses 100% lokal di browser &amp; tersimpan di IndexedDB.</p>
+              </div>
+            </div>
+
+            <div class="imei-upload-controls">
+              <div class="filter-group">
+                <label for="imei-upload-mode">MODE UPLOAD PERIODE</label>
+                <select id="imei-upload-mode" class="filter-input">
+                  <option value="merge">Gabung Periode (Merge tanpa duplikat)</option>
+                  <option value="replace">Ganti Semua Data (Replace)</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-navy" id="imei-pick-file-btn">Pilih File Excel (.xlsx)</button>
+              <button type="button" class="btn btn-secondary" id="imei-load-online-btn">Muat dari Sheet Online</button>
+            </div>
+          </div>
+
+          <p id="imei-upload-feedback" class="imei-upload-feedback" role="status" aria-live="polite" hidden></p>
+        </section>
+
+        <!-- LOADING STATE -->
+        <section class="section-box td-loading-panel" id="imei-loading-state" role="status" aria-live="polite" hidden>
+          <div class="td-loading-spinner" aria-hidden="true"></div>
+          <p class="td-loading-title" id="imei-loading-title">Memproses File Excel IMEI…</p>
+          <p class="td-loading-sub" id="imei-loading-sub">Membaca sheet DATA REKAM IMEI &amp; DATA PENETAPAN REGIM serta menyusun analitik…</p>
+          <div class="td-progress-track" aria-hidden="true"><div class="td-progress-bar"></div></div>
+          <div class="td-skel-grid" aria-hidden="true">
+            <div class="td-skel-block td-skel-kpi"></div>
+            <div class="td-skel-block td-skel-kpi"></div>
+            <div class="td-skel-block td-skel-kpi"></div>
+            <div class="td-skel-block td-skel-kpi"></div>
+          </div>
+        </section>
+
+        <!-- EMPTY PROMPT (shown before any Excel/online data is loaded) -->
+        <section class="section-box" id="imei-empty-state">
+          <div class="lookup-empty-state">
+            <p class="lookup-empty-title">Belum Ada Data Pendaftaran IMEI yang Dimuat</p>
+            <p class="lookup-empty-sub">Unggah file Excel periode harian, mingguan, atau bulanan melalui kotak di atas — atau klik <strong>Muat dari Sheet Online</strong> untuk langsung menelaah data IMEI terbaru.</p>
+          </div>
+        </section>
+
+        <!-- DASHBOARD CONTENT (shown once data is loaded) -->
+        <div id="imei-data-content" hidden>
+
+          <!-- FILTER BAR -->
+          <section class="filters-bar" aria-label="Filter periode dan status data IMEI">
+            <div class="filters-top-row">
+              <div class="preset-pills" id="imei-preset-pills">
+                <button type="button" class="preset-pill" data-ipreset="today">Hari Terakhir</button>
+                <button type="button" class="preset-pill" data-ipreset="7d">7 Hari</button>
+                <button type="button" class="preset-pill" data-ipreset="30d">30 Hari</button>
+                <button type="button" class="preset-pill" data-ipreset="month">Bulan Terakhir</button>
+                <button type="button" class="preset-pill active" data-ipreset="all">Semua Periode</button>
+              </div>
+              <span id="imei-filter-summary" class="table-info" style="margin-left:0;">—</span>
+            </div>
+
+            <div class="filters-controls-row">
+              <div class="filter-group">
+                <label for="imei-date-from">TANGGAL MULAI</label>
+                <input type="date" id="imei-date-from" class="filter-input" />
+              </div>
+              <div class="filter-group">
+                <label for="imei-date-to">TANGGAL AKHIR</label>
+                <input type="date" id="imei-date-to" class="filter-input" />
+              </div>
+              <div class="filter-group">
+                <label for="imei-status-filter">STATUS</label>
+                <select id="imei-status-filter" class="filter-input">
+                  <option value="ALL">Semua Status</option>
+                  <option value="PEMBEBASAN">PEMBEBASAN</option>
+                  <option value="BILLING">BILLING</option>
+                  <option value="BPPM">BPPM</option>
+                  <option value="PENDING">Pending Penelitian</option>
+                </select>
+              </div>
+              <div class="filter-group">
+                <label for="imei-ref-filter">REFERENSI HARGA</label>
+                <select id="imei-ref-filter" class="filter-input">
+                  <option value="ALL">Semua Referensi</option>
+                  <option value="SAMA DENGAN REFERENSI">Sama dengan Referensi</option>
+                  <option value="LEBIH BESAR DARI REFERENSI">Lebih Besar dari Referensi</option>
+                  <option value="LEBIH KECIL DARI REFERENSI">Lebih Kecil dari Referensi</option>
+                  <option value="TIDAK ADA REFERENSI HARGA">Tidak Ada Referensi Harga</option>
+                </select>
+              </div>
+              <div class="filter-group filter-group-search" style="flex: 1.4;">
+                <label for="imei-search">CARI PASPOR / NAMA / QR / HKT / PETUGAS</label>
+                <input type="search" id="imei-search" class="filter-input" placeholder="Paspor, nama, QR code, merk HP, flight, petugas…" />
+              </div>
+              <button type="button" class="btn btn-navy apply-btn" id="imei-apply-btn">Terapkan</button>
+            </div>
+          </section>
+
+          <!-- EXECUTIVE KEY INSIGHTS STRIP -->
+          <section class="insights-panel" aria-label="Key Insights Pendaftaran IMEI">
+            <div class="insights-header">
+              <div class="insights-title-wrap">
+                <h2 class="insights-heading">Key Insights Pendaftaran IMEI</h2>
+                <span class="insights-period-meta" id="imei-insights-meta">—</span>
+              </div>
+            </div>
+            <div class="insights-grid" id="imei-insights-grid"></div>
+          </section>
+
+          <!-- KPI GRID (6 Cards) -->
+          <section class="kpi-grid" aria-label="KPI Data IMEI">
+            <div class="kpi-card primary">
+              <div class="kpi-label">TOTAL PUNGUTAN IMEI (DEDUP PER QR)</div>
+              <div class="kpi-value" id="imei-kpi-pungutan">—</div>
+              <div class="kpi-sub" id="imei-kpi-pungutan-sub">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">TOTAL REGISTRASI / PENUMPANG</div>
+              <div class="kpi-value" id="imei-kpi-reg">—</div>
+              <div class="kpi-sub" id="imei-kpi-reg-sub">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">TOTAL UNIT HKT TERDAFTAR</div>
+              <div class="kpi-value" id="imei-kpi-hkt">—</div>
+              <div class="kpi-sub" id="imei-kpi-hkt-sub">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">CAKUPAN REFERENSI HARGA</div>
+              <div class="kpi-value" id="imei-kpi-ref">—</div>
+              <div class="kpi-sub" id="imei-kpi-ref-sub">—</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">PENYELESAIAN BILLING &amp; BPPM</div>
+              <div class="kpi-value" id="imei-kpi-billing">—</div>
+              <div class="kpi-sub" id="imei-kpi-billing-sub">—</div>
+            </div>
+            <div class="kpi-card accent">
+              <div class="kpi-label">PEMBEBASAN PMI &amp; MEDIAN SLA</div>
+              <div class="kpi-value" id="imei-kpi-pmi">—</div>
+              <div class="kpi-sub" id="imei-kpi-pmi-sub">—</div>
+            </div>
+          </section>
+
+          <!-- CHARTS ROW 1 -->
+          <section class="charts-row">
+            <div class="chart-box" style="flex: 2; min-width: 280px;">
+              <div class="chart-header">
+                <span class="chart-title">TREN HARIAN REGISTRASI HKT &amp; PUNGUTAN (RP)</span>
+              </div>
+              <div class="chart-canvas-wrap"><canvas id="imei-chart-trend"></canvas></div>
+            </div>
+            <div class="chart-box" style="flex: 1; min-width: 260px;">
+              <div class="chart-header" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="chart-title">DISTRIBUSI STATUS / REFERENSI</span>
+                <select id="imei-donut-mode" class="filter-input" style="padding:4px 8px; font-size:12px; width:auto;">
+                  <option value="ref">Referensi Harga</option>
+                  <option value="status">Status Registrasi</option>
+                </select>
+              </div>
+              <div class="chart-canvas-wrap"><canvas id="imei-chart-donut"></canvas></div>
+            </div>
+          </section>
+
+          <!-- CHARTS ROW 2 -->
+          <section class="charts-row">
+            <div class="chart-box" style="flex: 1.2; min-width: 280px;">
+              <div class="chart-header">
+                <span class="chart-title">TOP 10 MERK / TIPE HKT TERBANYAK</span>
+              </div>
+              <div class="chart-canvas-wrap"><canvas id="imei-chart-devices"></canvas></div>
+            </div>
+            <div class="chart-box" style="flex: 1; min-width: 260px;">
+              <div class="chart-header" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="chart-title">TOP 10 PENERBANGAN / NEGARA</span>
+                <select id="imei-origin-mode" class="filter-input" style="padding:4px 8px; font-size:12px; width:auto;">
+                  <option value="voyage">No. Penerbangan (Voyage)</option>
+                  <option value="country">Kode Negara</option>
+                </select>
+              </div>
+              <div class="chart-canvas-wrap"><canvas id="imei-chart-origin"></canvas></div>
+            </div>
+          </section>
+
+          <!-- SWITCHABLE DETAIL TABLES -->
+          <section class="section-box" aria-label="Tabel rincian data IMEI">
+            <div class="chart-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+              <div class="preset-pills" id="imei-subtab-pills">
+                <button type="button" class="preset-pill active" data-subtab="penetapan">Penetapan REGIM</button>
+                <button type="button" class="preset-pill" data-subtab="rekam">Data Rekam IMEI</button>
+                <button type="button" class="preset-pill" data-subtab="officers">Kinerja Petugas</button>
+              </div>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <select id="imei-table-sort" class="filter-input" style="padding:4px 8px; font-size:12px; width:auto;">
+                  <option value="date">Tanggal Terbaru</option>
+                  <option value="pungutan">Pungutan Tertinggi</option>
+                  <option value="usd">Harga USD Tertinggi</option>
+                  <option value="underref">Prioritas Di Bawah Referensi</option>
+                </select>
+                <span id="imei-table-count" class="text-muted" style="font-size:12px;">—</span>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="detail-table">
+                <thead id="imei-detail-thead"></thead>
+                <tbody id="imei-detail-tbody"></tbody>
+              </table>
+            </div>
+            <div class="pagination" id="imei-detail-pagination"></div>
+          </section>
+
+        </div>
+      </div>
+    </div>
+  `;
+};
+
+// ============================================================
+// CONTROLLER & STATE
+// ============================================================
+
+const imeiState = {
+  wired: false,
+  hydrated: false,
+  loading: false,
+  rekam: [],
+  penetapan: [],
+  filteredRekam: [],
+  filteredPenetapan: [],
+  analytics: null,
+  meta: null,
+  activeSubtab: 'penetapan',
+  page: 1,
+  charts: {
+    trend: null,
+    donut: null,
+    devices: null,
+    origin: null,
+  },
+};
+
+const getThemeColors = () => {
+  const cs = getComputedStyle(document.documentElement);
+  return {
+    text: cs.getPropertyValue('--text-dim').trim() || '#64748b',
+    grid: cs.getPropertyValue('--chart-grid').trim() || '#e2e8f0',
+    navy: cs.getPropertyValue('--navy').trim() || '#0f2942',
+    accent: cs.getPropertyValue('--accent').trim() || '#b87612',
+    green: cs.getPropertyValue('--green').trim() || '#059669',
+    blue: cs.getPropertyValue('--blue').trim() || '#2563eb',
+    red: cs.getPropertyValue('--red').trim() || '#dc2626',
+  };
+};
+
+const destroyCharts = () => {
+  Object.keys(imeiState.charts).forEach(k => {
+    if (imeiState.charts[k]) {
+      imeiState.charts[k].destroy();
+      imeiState.charts[k] = null;
+    }
+  });
+};
+
+const setStatusBadge = (text, cls = '') => {
+  const el = document.getElementById('imei-status-badge');
+  if (el) {
+    el.textContent = text;
+    el.className = 'live-badge' + (cls ? ' ' + cls : '');
+  }
+};
+
+const setFeedback = (text, isError = false) => {
+  const el = document.getElementById('imei-upload-feedback');
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.textContent = text;
+  el.className = 'imei-upload-feedback' + (isError ? ' is-error' : '');
+  el.hidden = false;
+};
+
+const setLoadingUi = (loading, title = 'Memproses Data IMEI…', sub = 'Mohon tunggu sejenak…') => {
+  imeiState.loading = loading;
+  const loader = document.getElementById('imei-loading-state');
+  const empty = document.getElementById('imei-empty-state');
+  const content = document.getElementById('imei-data-content');
+  const tEl = document.getElementById('imei-loading-title');
+  const sEl = document.getElementById('imei-loading-sub');
+  if (tEl) tEl.textContent = title;
+  if (sEl) sEl.textContent = sub;
+
+  const hasData = imeiState.rekam.length > 0 || imeiState.penetapan.length > 0;
+  if (loader) { loader.hidden = !loading; loader.style.display = loading ? '' : 'none'; }
+  if (empty) { empty.hidden = loading || hasData; empty.style.display = (loading || hasData) ? 'none' : ''; }
+  if (content) { content.hidden = loading || !hasData; content.style.display = (loading || !hasData) ? 'none' : ''; }
+
+  ['imei-pick-file-btn', 'imei-load-online-btn', 'imei-apply-btn'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = loading;
+  });
+  const expX = document.getElementById('imei-export-xlsx');
+  const expC = document.getElementById('imei-export-csv');
+  const clr = document.getElementById('imei-clear-btn');
+  if (expX) expX.disabled = loading || !hasData;
+  if (expC) expC.disabled = loading || !hasData;
+  if (clr) clr.disabled = loading || !hasData;
+};
+
+const getDatasetDateBounds = () => {
+  let minD = '';
+  let maxD = '';
+  const scan = (arr) => {
+    for (const r of arr) {
+      if (!r.dateStr) continue;
+      if (!minD || r.dateStr < minD) minD = r.dateStr;
+      if (!maxD || r.dateStr > maxD) maxD = r.dateStr;
+    }
+  };
+  scan(imeiState.rekam);
+  scan(imeiState.penetapan);
+  return { minD, maxD };
+};
+
+const updateHeaderSummary = () => {
+  const hasData = imeiState.rekam.length > 0 || imeiState.penetapan.length > 0;
+  const pill = document.getElementById('imei-period-pill');
+  if (!hasData) {
+    setStatusBadge('Belum ada data lokal', '');
+    if (pill) pill.hidden = true;
+    return;
+  }
+  const { minD, maxD } = getDatasetDateBounds();
+  const src = imeiState.meta?.source || 'Excel Lokal';
+  setStatusBadge(`${src} · ${fmtNum(imeiState.rekam.length)} Rekam · ${fmtNum(imeiState.penetapan.length)} Penetapan`, 'ok');
+  if (pill && minD && maxD) {
+    pill.textContent = `Periode: ${fmtDateID(minD)} – ${fmtDateID(maxD)}`;
+    pill.hidden = false;
+  }
+};
+
+// ============================================================
+// FILTERING & PRESETS
+// ============================================================
+
+const applyImeiPreset = (preset) => {
+  const { minD, maxD } = getDatasetDateBounds();
+  let from = minD;
+  let to = maxD;
+  if (maxD) {
+    if (preset === 'today') from = maxD;
+    else if (preset === '7d') from = shiftDateStr(maxD, -6);
+    else if (preset === '30d') from = shiftDateStr(maxD, -29);
+    else if (preset === 'month') from = maxD.slice(0, 7) + '-01';
+  }
+  const fEl = document.getElementById('imei-date-from');
+  const tEl = document.getElementById('imei-date-to');
+  if (fEl) fEl.value = from || '';
+  if (tEl) tEl.value = to || '';
+  document.querySelectorAll('#imei-preset-pills .preset-pill').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.ipreset === preset);
+  });
+  applyImeiFilters();
+};
+
+const applyImeiFilters = () => {
+  const from = document.getElementById('imei-date-from')?.value || '';
+  const to = document.getElementById('imei-date-to')?.value || '';
+  const status = document.getElementById('imei-status-filter')?.value || 'ALL';
+  const ref = document.getElementById('imei-ref-filter')?.value || 'ALL';
+  const q = (document.getElementById('imei-search')?.value || '').trim().toLowerCase();
+
+  imeiState.filteredRekam = imeiState.rekam.filter(r => {
+    if (from && (!r.dateStr || r.dateStr < from)) return false;
+    if (to && (!r.dateStr || r.dateStr > to)) return false;
+    if (status !== 'ALL' && r.finalStatus !== status) return false;
+    if (q && !r.searchBlob.includes(q)) return false;
+    return true;
+  });
+
+  imeiState.filteredPenetapan = imeiState.penetapan.filter(p => {
+    if (from && (!p.dateStr || p.dateStr < from)) return false;
+    if (to && (!p.dateStr || p.dateStr > to)) return false;
+    if (status !== 'ALL' && p.statusReg !== status) return false;
+    if (ref !== 'ALL' && p.hargaRefStatus !== ref) return false;
+    if (q && !p.searchBlob.includes(q)) return false;
+    return true;
+  });
+
+  imeiState.analytics = computeImeiAnalytics(imeiState.filteredRekam, imeiState.filteredPenetapan);
+  imeiState.page = 1;
+
+  const fs = document.getElementById('imei-filter-summary');
+  if (fs) {
+    fs.textContent = `${fmtNum(imeiState.filteredRekam.length)} rekam · ${fmtNum(imeiState.filteredPenetapan.length)} item penetapan`;
+  }
+
+  renderImeiDashboard();
+};
+
+// ============================================================
+// DASHBOARD RENDERERS (Insights, KPIs, Charts, Tables)
+// ============================================================
+
+const renderImeiDashboard = () => {
+  const a = imeiState.analytics;
+  if (!a) return;
+
+  const from = document.getElementById('imei-date-from')?.value || '';
+  const to = document.getElementById('imei-date-to')?.value || '';
+  const metaEl = document.getElementById('imei-insights-meta');
+  if (metaEl) {
+    metaEl.textContent = (from && to) ? `${fmtDateID(from)} s.d. ${fmtDateID(to)}` : 'Seluruh periode tersimpan';
+  }
+
+  // 1. Key Insights Strip
+  const totalStatusBase = a.regStatusCounts.PEMBEBASAN + a.regStatusCounts.BILLING + a.regStatusCounts.BPPM + a.regStatusCounts.PENDING;
+  const paidHkt = a.regStatusCounts.BILLING + a.regStatusCounts.BPPM;
+  const paidPct = totalStatusBase > 0 ? ((paidHkt / totalStatusBase) * 100).toFixed(1) : '0.0';
+  const topDev = a.topDevices[0] || { name: '—', count: 0 };
+  const topDevShare = a.totalHkt > 0 ? ((topDev.count / a.totalHkt) * 100).toFixed(1) : '0.0';
+
+  const insGrid = document.getElementById('imei-insights-grid');
+  if (insGrid) {
+    insGrid.innerHTML = `
+      <div class="insight-card tone-positive">
+        <span class="insight-tag">RASIO BAYAR VS PEMBEBASAN</span>
+        <div class="insight-metric">${paidPct}%</div>
+        <div class="insight-title">${fmtNum(paidHkt)} unit Billing/BPPM dari ${fmtNum(totalStatusBase)} item</div>
+        <div class="insight-detail">Bebas langsung: ${fmtNum(a.rekamFunnel.bebasLangsung)} · Pending penelitian: ${fmtNum(a.rekamFunnel.pending || a.regStatusCounts.PENDING)}</div>
+      </div>
+      <div class="insight-card ${a.refStatusCounts.LEBIH_KECIL > 0 ? 'tone-accent' : 'tone-info'}">
+        <span class="insight-tag">KEPATUHAN REFERENSI HARGA</span>
+        <div class="insight-metric">${a.hasRefPct.toFixed(1)}%</div>
+        <div class="insight-title">${fmtNum(a.refStatusCounts.LEBIH_KECIL)} item di bawah referensi (${a.underRefPct.toFixed(1)}%)</div>
+        <div class="insight-detail">Sama: ${fmtNum(a.refStatusCounts.SAMA)} · Lebih besar: ${fmtNum(a.refStatusCounts.LEBIH_BESAR)} · Tanpa ref: ${fmtNum(a.refStatusCounts.TIDAK_ADA)}</div>
+      </div>
+      <div class="insight-card tone-info">
+        <span class="insight-tag">SLA PENETAPAN REGIM</span>
+        <div class="insight-metric">${a.medianSla !== null ? a.medianSla + ' mnt' : '—'}</div>
+        <div class="insight-title">Median durasi rekam → penetapan</div>
+        <div class="insight-detail">Rata-rata: ${a.avgSla !== null ? a.avgSla + ' menit' : '—'} (${fmtNum(a.uniquePenetapanQr)} QR terhitung)</div>
+      </div>
+      <div class="insight-card tone-neutral">
+        <span class="insight-tag">DOMINASI HKT &amp; PMI</span>
+        <div class="insight-metric">${topDevShare}%</div>
+        <div class="insight-title">${esc(topDev.name.slice(0, 28))} (${fmtNum(topDev.count)} unit)</div>
+        <div class="insight-detail">Pembebasan PMI: ${fmtNum(a.pmiDevices)} unit (${fmtNum(a.pmiQrCount)} penumpang)</div>
+      </div>
+    `;
+  }
+
+  // 2. KPI Cards
+  document.getElementById('imei-kpi-pungutan').textContent = fmtIDR(a.totalPungutan);
+  document.getElementById('imei-kpi-pungutan-sub').textContent =
+    `BM ${fmtIDR(a.totalBm)} · PPN ${fmtIDR(a.totalPpn)} · ${fmtNum(a.paidDocCount)} QR bayar`;
+
+  document.getElementById('imei-kpi-reg').textContent = fmtNum(a.totalRegistrations);
+  document.getElementById('imei-kpi-reg-sub').textContent =
+    imeiState.filteredRekam.length > 0
+      ? `Bebas langsung: ${fmtNum(a.rekamFunnel.bebasLangsung)} · Penelitian: ${fmtNum(a.rekamFunnel.penelitian)}`
+      : `${fmtNum(a.uniquePenetapanQr)} QR unik penetapan REGIM`;
+
+  const avgHkt = a.totalRegistrations > 0 ? (a.totalHkt / a.totalRegistrations).toFixed(2) : '0';
+  document.getElementById('imei-kpi-hkt').textContent = fmtNum(a.totalHkt);
+  document.getElementById('imei-kpi-hkt-sub').textContent =
+    `Rata-rata ${avgHkt} unit/penumpang · ${fmtNum(a.totalPenetapanHkt)} item REGIM`;
+
+  document.getElementById('imei-kpi-ref').textContent = `${a.hasRefPct.toFixed(1)}%`;
+  document.getElementById('imei-kpi-ref-sub').textContent =
+    `> USD 500: ${fmtNum(a.priceOver500)} · ≤ USD 500: ${fmtNum(a.priceUnderOrEq500)}`;
+
+  document.getElementById('imei-kpi-billing').textContent = fmtNum(paidHkt);
+  document.getElementById('imei-kpi-billing-sub').textContent =
+    `Billing: ${fmtNum(a.regStatusCounts.BILLING)} · BPPM: ${fmtNum(a.regStatusCounts.BPPM)} · Bebas: ${fmtNum(a.regStatusCounts.PEMBEBASAN)}`;
+
+  document.getElementById('imei-kpi-pmi').textContent = `${fmtNum(a.pmiDevices)} unit`;
+  document.getElementById('imei-kpi-pmi-sub').textContent =
+    `${fmtNum(a.pmiQrCount)} penumpang PMI · Median SLA ${a.medianSla !== null ? a.medianSla + ' mnt' : '—'}`;
+
+  // 3. Charts
+  renderImeiCharts(a);
+
+  // 4. Active Detail Table
+  renderImeiTable();
+};
+
+const renderImeiCharts = (a) => {
+  const tc = getThemeColors();
+
+  // Chart 1: Daily HKT & Pungutan Combo
+  if (imeiState.charts.trend) imeiState.charts.trend.destroy();
+  const trendCtx = document.getElementById('imei-chart-trend');
+  if (trendCtx && a.dailySeries.length > 0) {
+    imeiState.charts.trend = new Chart(trendCtx, {
+      type: 'bar',
+      data: {
+        labels: a.dailySeries.map(d => d.date.slice(5)),
+        datasets: [
+          {
+            type: 'bar',
+            label: 'Unit HKT',
+            data: a.dailySeries.map(d => d.hktCount),
+            backgroundColor: tc.navy,
+            borderRadius: 4,
+            yAxisID: 'y',
+            maxBarThickness: 28,
+          },
+          {
+            type: 'line',
+            label: 'Pungutan (Rp)',
+            data: a.dailySeries.map(d => d.pungutan),
+            borderColor: tc.accent,
+            backgroundColor: tc.accent,
+            tension: 0.28,
+            pointRadius: 2.5,
+            borderWidth: 2,
+            yAxisID: 'y1',
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { labels: { color: tc.text, boxWidth: 10, font: { size: 11 } } },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => ctx.datasetIndex === 1
+                ? `Pungutan: ${fmtIDRFull(ctx.parsed.y)}`
+                : `Unit HKT: ${fmtNum(ctx.parsed.y)}`,
+            },
+          },
+        },
+        scales: {
+          x: { grid: { display: false }, ticks: { color: tc.text, font: { size: 10 } } },
+          y: { position: 'left', grid: { color: tc.grid }, ticks: { color: tc.text } },
+          y1: {
+            position: 'right',
+            grid: { drawOnChartArea: false },
+            ticks: { color: tc.accent, callback: (v) => fmtIDR(v) },
+          },
+        },
+      },
+    });
+  }
+
+  // Chart 2: Doughnut (Referensi Harga or Status Registrasi)
+  const donutMode = document.getElementById('imei-donut-mode')?.value || 'ref';
+  let dLabels, dVals, dColors;
+  if (donutMode === 'status') {
+    dLabels = ['Pembebasan', 'Billing', 'BPPM', 'Pending'];
+    dVals = [a.regStatusCounts.PEMBEBASAN, a.regStatusCounts.BILLING, a.regStatusCounts.BPPM, a.regStatusCounts.PENDING];
+    dColors = ['#059669', '#2563eb', '#d97706', '#94a3b8'];
+  } else {
+    dLabels = ['Sama Referensi', 'Tidak Ada Ref', 'Lebih Besar Ref', 'Lebih Kecil Ref'];
+    dVals = [a.refStatusCounts.SAMA, a.refStatusCounts.TIDAK_ADA, a.refStatusCounts.LEBIH_BESAR, a.refStatusCounts.LEBIH_KECIL];
+    dColors = ['#059669', '#94a3b8', '#2563eb', '#dc2626'];
+  }
+  if (imeiState.charts.donut) imeiState.charts.donut.destroy();
+  const donutCtx = document.getElementById('imei-chart-donut');
+  if (donutCtx) {
+    imeiState.charts.donut = new Chart(donutCtx, {
+      type: 'doughnut',
+      data: {
+        labels: dLabels,
+        datasets: [{ data: dVals, backgroundColor: dColors, borderWidth: 0 }],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        cutout: '62%',
+        plugins: {
+          legend: {
+            position: window.innerWidth <= 768 ? 'bottom' : 'right',
+            labels: { color: tc.text, boxWidth: 10, padding: 10, font: { size: 11 } },
+          },
+        },
+      },
+    });
+  }
+
+  // Chart 3: Top 10 Devices (Horizontal Bar)
+  if (imeiState.charts.devices) imeiState.charts.devices.destroy();
+  const devCtx = document.getElementById('imei-chart-devices');
+  if (devCtx) {
+    imeiState.charts.devices = new Chart(devCtx, {
+      type: 'bar',
+      data: {
+        labels: a.topDevices.map(d => d.name.slice(0, 26)),
+        datasets: [{
+          label: 'Unit',
+          data: a.topDevices.map(d => d.count),
+          backgroundColor: tc.navy,
+          borderRadius: 4,
+          maxBarThickness: 22,
+        }],
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { grid: { color: tc.grid }, ticks: { color: tc.text } },
+          y: { grid: { display: false }, ticks: { color: tc.text, font: { size: 10.5 } } },
+        },
+      },
+    });
+  }
+
+  // Chart 4: Top 10 Voyages or Countries (Horizontal Bar)
+  const originMode = document.getElementById('imei-origin-mode')?.value || 'voyage';
+  const originList = originMode === 'country' ? a.topCountries : a.topVoyages;
+  if (imeiState.charts.origin) imeiState.charts.origin.destroy();
+  const origCtx = document.getElementById('imei-chart-origin');
+  if (origCtx) {
+    imeiState.charts.origin = new Chart(origCtx, {
+      type: 'bar',
+      data: {
+        labels: originList.map(d => d.name),
+        datasets: [{
+          label: 'Unit HKT',
+          data: originList.map(d => d.count),
+          backgroundColor: tc.accent,
+          borderRadius: 4,
+          maxBarThickness: 22,
+        }],
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { grid: { color: tc.grid }, ticks: { color: tc.text } },
+          y: { grid: { display: false }, ticks: { color: tc.text, font: { size: 11 } } },
+        },
+      },
+    });
+  }
+};
+
+const renderPagination = (totalItems) => {
+  const el = document.getElementById('imei-detail-pagination');
+  if (!el) return;
+  const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
+  const page = Math.min(imeiState.page, totalPages);
+  const start = totalItems === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const end = Math.min(totalItems, page * PAGE_SIZE);
+
+  el.innerHTML = `
+    <span class="table-info" style="margin-right:auto;margin-left:0;">Menampilkan ${fmtNum(start)}–${fmtNum(end)} dari ${fmtNum(totalItems)} baris</span>
+    <button type="button" class="page-btn" data-idir="prev" ${page <= 1 ? 'disabled' : ''}>← Sebelumnya</button>
+    <span class="table-info" style="margin:0 6px;">Hal ${fmtNum(page)} / ${fmtNum(totalPages)}</span>
+    <button type="button" class="page-btn" data-idir="next" ${page >= totalPages ? 'disabled' : ''}>Berikutnya →</button>
+  `;
+  el.querySelector('[data-idir="prev"]')?.addEventListener('click', () => {
+    if (imeiState.page > 1) { imeiState.page--; renderImeiTable(); }
+  });
+  el.querySelector('[data-idir="next"]')?.addEventListener('click', () => {
+    if (imeiState.page < totalPages) { imeiState.page++; renderImeiTable(); }
+  });
+};
+
+const statusBadgeHtml = (st) => {
+  if (st === 'BILLING') return '<span class="doc-badge badge-CD">BILLING</span>';
+  if (st === 'BPPM') return '<span class="doc-badge badge-IMEI">BPPM</span>';
+  if (st === 'PEMBEBASAN') return '<span class="doc-badge badge-PIBK">PEMBEBASAN</span>';
+  return `<span class="loc-pill">${esc(st || 'PENDING')}</span>`;
+};
+
+const refBadgeHtml = (ref) => {
+  if (ref === 'LEBIH KECIL DARI REFERENSI') {
+    return '<span class="doc-badge" style="background:var(--red-soft);color:var(--red);">DI BAWAH REF</span>';
+  }
+  if (ref === 'LEBIH BESAR DARI REFERENSI') {
+    return '<span class="doc-badge badge-CD">DI ATAS REF</span>';
+  }
+  if (ref === 'SAMA DENGAN REFERENSI') {
+    return '<span class="doc-badge badge-PIBK">SESUAI REF</span>';
+  }
+  return '<span class="loc-pill">TANPA REF</span>';
+};
+
+const renderImeiTable = () => {
+  const thead = document.getElementById('imei-detail-thead');
+  const tbody = document.getElementById('imei-detail-tbody');
+  const cntEl = document.getElementById('imei-table-count');
+  const sortMode = document.getElementById('imei-table-sort')?.value || 'date';
+  if (!thead || !tbody) return;
+
+  const subtab = imeiState.activeSubtab;
+
+  if (subtab === 'penetapan') {
+    thead.innerHTML = `
+      <tr>
+        <th>Tgl</th>
+        <th>QR Code</th>
+        <th>Identitas / Nama</th>
+        <th>Flight</th>
+        <th>Merk/Tipe HKT</th>
+        <th>Status</th>
+        <th>Harga (USD)</th>
+        <th>Ref. Harga</th>
+        <th>Total Pungutan</th>
+        <th>Petugas</th>
+      </tr>
+    `;
+    const list = imeiState.filteredPenetapan.slice().sort((a, b) => {
+      if (sortMode === 'pungutan') return b.totalPungutan - a.totalPungutan || b.hargaPetugasUsd - a.hargaPetugasUsd;
+      if (sortMode === 'usd') return b.hargaPetugasUsd - a.hargaPetugasUsd;
+      if (sortMode === 'underref') {
+        const ua = a.hargaRefStatus === 'LEBIH KECIL DARI REFERENSI' ? 1 : 0;
+        const ub = b.hargaRefStatus === 'LEBIH KECIL DARI REFERENSI' ? 1 : 0;
+        if (ub !== ua) return ub - ua;
+        return b.hargaPetugasUsd - a.hargaPetugasUsd;
+      }
+      return (b.dateStr || '').localeCompare(a.dateStr || '') || b.totalPungutan - a.totalPungutan;
+    });
+    if (cntEl) cntEl.textContent = `${fmtNum(list.length)} item penetapan REGIM`;
+    const start = (imeiState.page - 1) * PAGE_SIZE;
+    const slice = list.slice(start, start + PAGE_SIZE);
+    tbody.innerHTML = slice.length
+      ? slice.map(p => `
+        <tr>
+          <td class="mono">${esc(p.dateStr || '—')}</td>
+          <td class="mono">${esc(p.qrCode)}</td>
+          <td><strong>${esc(p.nama)}</strong><div class="sub-muted mono">${esc(p.identitas)} · ${esc(p.kodeNegara)}</div></td>
+          <td><span class="loc-pill">${esc(p.noVoyage)}</span></td>
+          <td>${esc(p.merkTipe)}<div class="sub-muted">${esc(p.storage)}${p.isPmi ? ' · PMI' : ''}</div></td>
+          <td>${statusBadgeHtml(p.statusReg)}</td>
+          <td class="num mono">${p.hargaPetugasUsd > 0 ? '$' + fmtNum(Math.round(p.hargaPetugasUsd)) : '—'}</td>
+          <td>${refBadgeHtml(p.hargaRefStatus)}</td>
+          <td class="num" style="font-weight:700;">${p.totalPungutan > 0 ? fmtIDRFull(p.totalPungutan) : '—'}</td>
+          <td>${esc(p.namaPetugas)}</td>
+        </tr>
+      `).join('')
+      : '<tr><td colspan="10" class="text-muted" style="text-align:center;padding:24px;">Tidak ada data penetapan REGIM sesuai filter.</td></tr>';
+    renderPagination(list.length);
+    return;
+  }
+
+  if (subtab === 'rekam') {
+    thead.innerHTML = `
+      <tr>
+        <th>Waktu Rekam</th>
+        <th>No Dokumen</th>
+        <th>QR Code</th>
+        <th>Paspor</th>
+        <th>HKT 1</th>
+        <th>HKT 2</th>
+        <th>Status Awal</th>
+        <th>Status Penelitian</th>
+        <th>Petugas</th>
+      </tr>
+    `;
+    const list = imeiState.filteredRekam.slice().sort((a, b) => (b.dateStr || '').localeCompare(a.dateStr || ''));
+    if (cntEl) cntEl.textContent = `${fmtNum(list.length)} registrasi rekam IMEI`;
+    const start = (imeiState.page - 1) * PAGE_SIZE;
+    const slice = list.slice(start, start + PAGE_SIZE);
+    tbody.innerHTML = slice.length
+      ? slice.map(r => `
+        <tr>
+          <td class="mono">${esc(r.waktuRekam || r.dateStr || '—')}</td>
+          <td class="mono">${esc(r.noDok)}</td>
+          <td class="mono">${esc(r.qrCode)}</td>
+          <td class="mono">${esc(r.paspor)}</td>
+          <td>${esc(r.hkt1)}</td>
+          <td>${esc(r.hkt2 || '—')}</td>
+          <td>${statusBadgeHtml(r.statusAwal)}</td>
+          <td>${r.statusPenelitian ? statusBadgeHtml(r.statusPenelitian) : '<span class="loc-pill">—</span>'}</td>
+          <td>${esc(r.namaPetugas)}</td>
+        </tr>
+      `).join('')
+      : '<tr><td colspan="9" class="text-muted" style="text-align:center;padding:24px;">Tidak ada data rekam IMEI sesuai filter.</td></tr>';
+    renderPagination(list.length);
+    return;
+  }
+
+  // Subtab C: Kinerja Petugas
+  thead.innerHTML = `
+    <tr>
+      <th>Nama Petugas</th>
+      <th>NIP</th>
+      <th>Rekam IMEI</th>
+      <th>Penetapan (QR)</th>
+      <th>Unit HKT</th>
+      <th>Billing / BPPM</th>
+      <th>Di Bawah Ref</th>
+      <th>Median SLA</th>
+      <th>Total Pungutan (Dedup)</th>
+    </tr>
+  `;
+  const officers = (imeiState.analytics?.officers || []).slice().sort((a, b) => {
+    if (sortMode === 'underref') return b.underRef - a.underRef || b.penQrCount - a.penQrCount;
+    if (sortMode === 'pungutan') return b.pungutan - a.pungutan;
+    return (b.penQrCount + b.rekamCount) - (a.penQrCount + a.rekamCount);
+  });
+  if (cntEl) cntEl.textContent = `${fmtNum(officers.length)} petugas pemeriksa`;
+  const start = (imeiState.page - 1) * PAGE_SIZE;
+  const slice = officers.slice(start, start + PAGE_SIZE);
+  tbody.innerHTML = slice.length
+    ? slice.map(o => `
+      <tr>
+        <td style="font-weight:600;">${esc(o.name)}</td>
+        <td class="mono">${esc(o.nip)}</td>
+        <td class="num">${fmtNum(o.rekamCount)}</td>
+        <td class="num">${fmtNum(o.penQrCount)}</td>
+        <td class="num">${fmtNum(o.penHkt)}</td>
+        <td class="num">${fmtNum(o.billingCount)}</td>
+        <td class="num" style="${o.underRef > 0 ? 'color:var(--red);font-weight:700;' : ''}">${fmtNum(o.underRef)}</td>
+        <td class="num mono">${o.medianSla !== null ? o.medianSla + ' mnt' : '—'}</td>
+        <td class="num" style="font-weight:700;color:var(--green);">${fmtIDRFull(o.pungutan)}</td>
+      </tr>
+    `).join('')
+    : '<tr><td colspan="9" class="text-muted" style="text-align:center;padding:24px;">Tidak ada data petugas pada filter aktif.</td></tr>';
+  renderPagination(officers.length);
+};
+
+// ============================================================
+// EXCEL / CSV UPLOAD & ONLINE SHEET LOADER
+// ============================================================
+
+const handleUploadedFiles = async (fileList) => {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (!window.XLSX) {
+    setFeedback('Library SheetJS belum siap. Refresh halaman lalu coba lagi.', true);
+    return;
+  }
+
+  const mode = document.getElementById('imei-upload-mode')?.value || 'merge';
+  setFeedback('');
+  setStatusBadge('Memproses file Excel…', 'is-loading');
+  setLoadingUi(true, `Membaca ${files.length} file Excel IMEI…`, 'Mendeteksi sheet DATA REKAM IMEI & DATA PENETAPAN REGIM secara otomatis…');
+  await waitNextPaint();
+
+  try {
+    let incomingRekam = [];
+    let incomingPenetapan = [];
+    const detectedSheets = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const subEl = document.getElementById('imei-loading-sub');
+      if (subEl) subEl.textContent = `Mengurai file (${i + 1}/${files.length}): ${f.name}…`;
+      await waitNextPaint();
+
+      const buf = await f.arrayBuffer();
+      const wb = window.XLSX.read(buf, { type: 'array', raw: true });
+
+      for (const sName of wb.SheetNames) {
+        const ws = wb.Sheets[sName];
+        const rawRows = window.XLSX.utils.sheet_to_json(ws, { defval: '' });
+        if (!rawRows.length) continue;
+
+        const kind = detectImeiSheetKind(sName, rawRows[0]);
+        if (kind === 'rekam') {
+          const parsed = normalizeRekamRows(rawRows);
+          incomingRekam = incomingRekam.concat(parsed);
+          detectedSheets.push(`${f.name} → ${sName} (${fmtNum(parsed.length)} Rekam)`);
+        } else if (kind === 'penetapan') {
+          const parsed = normalizePenetapanRows(rawRows);
+          incomingPenetapan = incomingPenetapan.concat(parsed);
+          detectedSheets.push(`${f.name} → ${sName} (${fmtNum(parsed.length)} Penetapan)`);
+        }
+      }
+    }
+
+    if (!incomingRekam.length && !incomingPenetapan.length) {
+      setLoadingUi(false);
+      updateHeaderSummary();
+      setFeedback('Tidak ditemukan kolom DATA REKAM IMEI atau DATA PENETAPAN REGIM di file yang diunggah. Pastikan format header sesuai export REGIM/IMEI.', true);
+      return;
+    }
+
+    const merged = mergeImeiDatasets(
+      { rekam: imeiState.rekam, penetapan: imeiState.penetapan },
+      { rekam: incomingRekam, penetapan: incomingPenetapan },
+      mode
+    );
+
+    imeiState.rekam = merged.rekam;
+    imeiState.penetapan = merged.penetapan;
+    imeiState.meta = {
+      source: 'Excel Lokal',
+      updatedAt: new Date().toISOString(),
+      files: files.map(f => f.name),
+    };
+
+    try {
+      await saveImeiDatasetToDb({
+        rekam: imeiState.rekam,
+        penetapan: imeiState.penetapan,
+        meta: imeiState.meta,
+      });
+    } catch (dbErr) {
+      console.warn('IndexedDB save skipped:', dbErr);
+    }
+
+    setLoadingUi(false);
+    updateHeaderSummary();
+    applyImeiPreset('all');
+
+    const modeLabel = mode === 'replace' ? 'Diganti' : 'Digabung (anti-duplikat)';
+    setFeedback(
+      `${modeLabel}: +${fmtNum(merged.stats.rekamAdded)} rekam baru` +
+      (merged.stats.rekamUpdated ? ` (${fmtNum(merged.stats.rekamUpdated)} diperbarui)` : '') +
+      `, +${fmtNum(merged.stats.penetapanAdded)} penetapan baru` +
+      (merged.stats.penetapanUpdated ? ` (${fmtNum(merged.stats.penetapanUpdated)} diperbarui)` : '') +
+      `. Sumber: ${detectedSheets.join(' · ')}`
+    );
+  } catch (err) {
+    console.error('Gagal membaca file Excel IMEI:', err);
+    setLoadingUi(false);
+    updateHeaderSummary();
+    setFeedback(`Gagal membaca file: ${err?.message || err}`, true);
+  }
+};
+
+const loadFromOnlineSheet = async () => {
+  if (!isInternalUnlocked()) return;
+  const mode = document.getElementById('imei-upload-mode')?.value || 'replace';
+  setFeedback('');
+  setStatusBadge('Mengunduh Sheet Online…', 'is-loading');
+  setLoadingUi(true, 'Mengunduh Data IMEI dari Sheet Online…', 'Menarik tab DATA REKAM IMEI & DATA PENETAPAN REGIM…');
+  await waitNextPaint();
+
+  try {
+    const subEl = document.getElementById('imei-loading-sub');
+    if (subEl) subEl.textContent = '1/2 — Mengunduh DATA REKAM IMEI…';
+    const r1 = await fetch(gvizCsvUrl(ONLINE_IMEI_SHEET_ID, 'DATA REKAM IMEI'));
+    if (!r1.ok) throw new Error(`Gagal memuat DATA REKAM IMEI (HTTP ${r1.status})`);
+    const rawRekam = await parseCsvAsync(await r1.text(), ({ rows }) => {
+      if (subEl && rows > 0) subEl.textContent = `1/2 — Memproses ${fmtNum(rows)} baris DATA REKAM IMEI…`;
+    });
+
+    if (subEl) subEl.textContent = '2/2 — Mengunduh DATA PENETAPAN REGIM…';
+    const r2 = await fetch(gvizCsvUrl(ONLINE_IMEI_SHEET_ID, 'DATA PENETAPAN REGIM'));
+    if (!r2.ok) throw new Error(`Gagal memuat DATA PENETAPAN REGIM (HTTP ${r2.status})`);
+    const rawPen = await parseCsvAsync(await r2.text(), ({ rows }) => {
+      if (subEl && rows > 0) subEl.textContent = `2/2 — Memproses ${fmtNum(rows)} baris DATA PENETAPAN REGIM…`;
+    });
+
+    if (!isInternalUnlocked()) return;
+    const incomingRekam = normalizeRekamRows(rawRekam);
+    const incomingPenetapan = normalizePenetapanRows(rawPen);
+
+    const merged = mergeImeiDatasets(
+      { rekam: imeiState.rekam, penetapan: imeiState.penetapan },
+      { rekam: incomingRekam, penetapan: incomingPenetapan },
+      mode
+    );
+
+    imeiState.rekam = merged.rekam;
+    imeiState.penetapan = merged.penetapan;
+    imeiState.meta = {
+      source: 'Sheet Online',
+      updatedAt: new Date().toISOString(),
+    };
+
+    try {
+      await saveImeiDatasetToDb({
+        rekam: imeiState.rekam,
+        penetapan: imeiState.penetapan,
+        meta: imeiState.meta,
+      });
+    } catch (_) {}
+
+    setLoadingUi(false);
+    updateHeaderSummary();
+    applyImeiPreset('all');
+    setFeedback(`Berhasil memuat Sheet Online: ${fmtNum(imeiState.rekam.length)} Rekam IMEI & ${fmtNum(imeiState.penetapan.length)} Penetapan REGIM tersimpan di browser.`);
+  } catch (err) {
+    console.error('Gagal memuat Sheet Online IMEI:', err);
+    setLoadingUi(false);
+    updateHeaderSummary();
+    setFeedback(`Gagal memuat Sheet Online: ${err?.message || err}. Anda tetap dapat mengunggah file .xlsx langsung secara lokal.`, true);
+  }
+};
+
+const exportImeiFiltered = (fmt) => {
+  if (!window.XLSX) return;
+  const wb = window.XLSX.utils.book_new();
+  const from = document.getElementById('imei-date-from')?.value || 'all';
+  const to = document.getElementById('imei-date-to')?.value || 'all';
+
+  if (fmt === 'csv') {
+    const isPen = imeiState.activeSubtab === 'penetapan' || imeiState.filteredRekam.length === 0;
+    const rows = isPen
+      ? imeiState.filteredPenetapan.map(p => ({
+        'Tanggal': p.dateStr,
+        'QR Code': p.qrCode,
+        'Identitas': p.identitas,
+        'Nama Lengkap': p.nama,
+        'Negara': p.kodeNegara,
+        'No Voyage': p.noVoyage,
+        'Merk/Tipe HKT': p.merkTipe,
+        'Storage': p.storage,
+        'Status Registrasi': p.statusReg,
+        'Harga Petugas (USD)': p.hargaPetugasUsd,
+        'Referensi Harga': p.hargaRefStatus,
+        'Jenis Pembebasan': p.jenisPembebasan,
+        'BM (Rp)': p.bm,
+        'PPN (Rp)': p.ppn,
+        'PPh (Rp)': p.pph,
+        'Total Pungutan (Rp)': p.totalPungutan,
+        'Petugas': p.namaPetugas,
+      }))
+      : imeiState.filteredRekam.map(r => ({
+        'Tanggal': r.dateStr,
+        'Waktu Rekam': r.waktuRekam,
+        'No Dokumen': r.noDok,
+        'QR Code': r.qrCode,
+        'Paspor': r.paspor,
+        'HKT 1': r.hkt1,
+        'HKT 2': r.hkt2,
+        'Status Awal': r.statusAwal,
+        'Status Penelitian': r.statusPenelitian,
+        'Petugas': r.namaPetugas,
+      }));
+    const ws = window.XLSX.utils.json_to_sheet(rows);
+    window.XLSX.utils.book_append_sheet(wb, ws, 'Data_IMEI');
+    window.XLSX.writeFile(wb, `TermiDash_IMEI_${from}_sd_${to}.csv`, { bookType: 'csv' });
+    return;
+  }
+
+  // Multi-sheet Excel export (Ringkasan + Penetapan + Rekam + Kinerja Petugas)
+  const a = imeiState.analytics;
+  if (a) {
+    const summaryRows = [
+      { Metrik: 'Total Registrasi / Penumpang', Nilai: a.totalRegistrations },
+      { Metrik: 'Total Unit HKT', Nilai: a.totalHkt },
+      { Metrik: 'Total Pungutan (Rp, Dedup per QR)', Nilai: a.totalPungutan },
+      { Metrik: 'Total BM (Rp)', Nilai: a.totalBm },
+      { Metrik: 'Total PPN (Rp)', Nilai: a.totalPpn },
+      { Metrik: 'Total PPh (Rp)', Nilai: a.totalPph },
+      { Metrik: 'Memiliki Referensi Harga (Item)', Nilai: a.hasRefCount },
+      { Metrik: 'Belum Ada Referensi Harga (Item)', Nilai: a.refStatusCounts.TIDAK_ADA },
+      { Metrik: 'Penetapan Di Bawah Referensi (Item)', Nilai: a.refStatusCounts.LEBIH_KECIL },
+      { Metrik: 'Harga > USD 500 (Item)', Nilai: a.priceOver500 },
+      { Metrik: 'Harga <= USD 500 (Item)', Nilai: a.priceUnderOrEq500 },
+      { Metrik: 'Pembebasan PMI (Unit)', Nilai: a.pmiDevices },
+      { Metrik: 'Median SLA Penetapan (Menit)', Nilai: a.medianSla ?? '-' },
+    ];
+    window.XLSX.utils.book_append_sheet(wb, window.XLSX.utils.json_to_sheet(summaryRows), 'RINGKASAN');
+  }
+  if (imeiState.filteredPenetapan.length) {
+    window.XLSX.utils.book_append_sheet(
+      wb,
+      window.XLSX.utils.json_to_sheet(imeiState.filteredPenetapan.map(p => ({
+        'Tanggal': p.dateStr, 'QR Code': p.qrCode, 'No Penyelesaian': p.noPenyelesaian,
+        'Identitas': p.identitas, 'Nama Lengkap': p.nama, 'Negara': p.kodeNegara, 'No Voyage': p.noVoyage,
+        'Merk/Tipe HKT': p.merkTipe, 'Storage': p.storage, 'Status Registrasi': p.statusReg,
+        'Harga Petugas (USD)': p.hargaPetugasUsd, 'Referensi Harga': p.hargaRefStatus,
+        'Jenis Pembebasan': p.jenisPembebasan, 'BM (Rp)': p.bm, 'PPN (Rp)': p.ppn, 'PPh (Rp)': p.pph,
+        'Total Pungutan (Rp)': p.totalPungutan, 'SLA (Menit)': p.slaMinutes ?? '', 'Petugas': p.namaPetugas,
+      }))),
+      'PENETAPAN_REGIM'
+    );
+  }
+  if (imeiState.filteredRekam.length) {
+    window.XLSX.utils.book_append_sheet(
+      wb,
+      window.XLSX.utils.json_to_sheet(imeiState.filteredRekam.map(r => ({
+        'Tanggal': r.dateStr, 'Waktu Rekam': r.waktuRekam, 'No Dokumen': r.noDok, 'QR Code': r.qrCode,
+        'Paspor': r.paspor, 'HKT 1': r.hkt1, 'HKT 2': r.hkt2,
+        'Status Awal': r.statusAwal, 'Status Penelitian': r.statusPenelitian, 'Petugas': r.namaPetugas,
+      }))),
+      'REKAM_IMEI'
+    );
+  }
+  if (a?.officers?.length) {
+    window.XLSX.utils.book_append_sheet(
+      wb,
+      window.XLSX.utils.json_to_sheet(a.officers.map(o => ({
+        'Nama Petugas': o.name, 'NIP': o.nip, 'Rekam IMEI': o.rekamCount,
+        'Penetapan (QR)': o.penQrCount, 'Unit HKT': o.penHkt, 'Billing/BPPM': o.billingCount,
+        'Di Bawah Ref': o.underRef, 'Median SLA (Menit)': o.medianSla ?? '', 'Total Pungutan (Rp)': o.pungutan,
+      }))),
+      'KINERJA_PETUGAS'
+    );
+  }
+
+  window.XLSX.writeFile(wb, `TermiDash_IMEI_${from}_sd_${to}.xlsx`, { bookType: 'xlsx' });
+};
+
+// ============================================================
+// GATE SYNC, HYDRATION & EVENT WIRING
+// ============================================================
+
+const clearImeiDom = () => {
+  destroyCharts();
+  imeiState.filteredRekam = [];
+  imeiState.filteredPenetapan = [];
+  imeiState.analytics = null;
+  const tbody = document.getElementById('imei-detail-tbody');
+  if (tbody) tbody.innerHTML = '';
+  const ins = document.getElementById('imei-insights-grid');
+  if (ins) ins.innerHTML = '';
+  setFeedback('');
+};
+
+const hydrateFromIndexedDb = async () => {
+  if (!isInternalUnlocked()) return;
+  if (imeiState.hydrated) {
+    setLoadingUi(false);
+    updateHeaderSummary();
+    if (imeiState.rekam.length || imeiState.penetapan.length) {
+      if (!imeiState.analytics) applyImeiPreset('all');
+      else renderImeiDashboard();
+    }
+    return;
+  }
+
+  setLoadingUi(true, 'Memeriksa Penyimpanan Lokal IMEI…', 'Memuat dataset Excel yang tersimpan di browser Anda…');
+  await waitNextPaint();
+  const saved = await loadImeiDatasetFromDb();
+  imeiState.hydrated = true;
+
+  if (saved && (saved.rekam?.length || saved.penetapan?.length)) {
+    imeiState.rekam = saved.rekam || [];
+    imeiState.penetapan = saved.penetapan || [];
+    imeiState.meta = saved.meta || { source: 'Excel Lokal' };
+    setLoadingUi(false);
+    updateHeaderSummary();
+    applyImeiPreset('all');
+  } else {
+    setLoadingUi(false);
+    updateHeaderSummary();
+  }
+};
+
+const applyImeiGateUi = (unlocked = isInternalUnlocked(), hydrateNow = false) => {
+  const gate = document.getElementById('imei-gate');
+  const workspace = document.getElementById('imei-workspace');
+  if (gate) {
+    gate.hidden = unlocked;
+    gate.style.display = unlocked ? 'none' : '';
+  }
+  if (workspace) {
+    workspace.hidden = !unlocked;
+    workspace.style.display = unlocked ? '' : 'none';
+  }
+  const userEl = document.getElementById('imei-user-name');
+  if (userEl && unlocked) userEl.textContent = getInternalUsername();
+  if (!unlocked) {
+    clearImeiDom();
+  } else if (hydrateNow || document.getElementById('tab-imei')?.classList.contains('active')) {
+    hydrateFromIndexedDb();
+  }
+};
+
+const wireImeiControls = () => {
+  if (imeiState.wired) return;
+  imeiState.wired = true;
+
+  wireAccessGate('imei');
+
+  document.getElementById('imei-logout-btn')?.addEventListener('click', () => {
+    setInternalUnlocked(false);
+  });
+
+  onInternalAuthChange((unlocked) => {
+    applyImeiGateUi(unlocked, false);
+  });
+
+  // File picker & drag-and-drop
+  const fileInput = document.getElementById('imei-file-input');
+  const dropzone = document.getElementById('imei-dropzone');
+  const openPicker = () => {
+    if (imeiState.loading || !fileInput) return;
+    fileInput.value = '';
+    fileInput.click();
+  };
+
+  document.getElementById('imei-pick-file-btn')?.addEventListener('click', openPicker);
+  dropzone?.addEventListener('click', openPicker);
+  dropzone?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPicker(); }
+  });
+  fileInput?.addEventListener('change', (e) => handleUploadedFiles(e.target.files));
+
+  ['dragenter', 'dragover'].forEach(ev => {
+    dropzone?.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropzone.classList.add('is-dragover');
+    });
+  });
+  ['dragleave', 'drop'].forEach(ev => {
+    dropzone?.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('is-dragover');
+    });
+  });
+  dropzone?.addEventListener('drop', (e) => {
+    const dtFiles = e.dataTransfer?.files;
+    if (dtFiles?.length) handleUploadedFiles(dtFiles);
+  });
+
+  document.getElementById('imei-load-online-btn')?.addEventListener('click', loadFromOnlineSheet);
+
+  document.getElementById('imei-clear-btn')?.addEventListener('click', async () => {
+    await clearImeiDatasetFromDb();
+    imeiState.rekam = [];
+    imeiState.penetapan = [];
+    imeiState.meta = null;
+    clearImeiDom();
+    setLoadingUi(false);
+    updateHeaderSummary();
+    setFeedback('Data lokal IMEI berhasil dihapus dari browser.');
+  });
+
+  // Presets & Filters
+  document.querySelectorAll('#imei-preset-pills .preset-pill').forEach(btn => {
+    btn.addEventListener('click', () => applyImeiPreset(btn.dataset.ipreset));
+  });
+  document.getElementById('imei-apply-btn')?.addEventListener('click', applyImeiFilters);
+  ['imei-date-from', 'imei-date-to', 'imei-status-filter', 'imei-ref-filter'].forEach(id => {
+    document.getElementById(id)?.addEventListener('change', () => {
+      if (id === 'imei-date-from' || id === 'imei-date-to') {
+        document.querySelectorAll('#imei-preset-pills .preset-pill').forEach(b => b.classList.remove('active'));
+      }
+      applyImeiFilters();
+    });
+  });
+
+  let searchTimer = null;
+  document.getElementById('imei-search')?.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(applyImeiFilters, 220);
+  });
+
+  // Chart toggles
+  document.getElementById('imei-donut-mode')?.addEventListener('change', () => {
+    if (imeiState.analytics) renderImeiCharts(imeiState.analytics);
+  });
+  document.getElementById('imei-origin-mode')?.addEventListener('change', () => {
+    if (imeiState.analytics) renderImeiCharts(imeiState.analytics);
+  });
+
+  // Sub-table tabs & sort
+  document.querySelectorAll('#imei-subtab-pills .preset-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      imeiState.activeSubtab = btn.dataset.subtab || 'penetapan';
+      imeiState.page = 1;
+      document.querySelectorAll('#imei-subtab-pills .preset-pill').forEach(b => b.classList.toggle('active', b === btn));
+      renderImeiTable();
+    });
+  });
+  document.getElementById('imei-table-sort')?.addEventListener('change', () => {
+    imeiState.page = 1;
+    renderImeiTable();
+  });
+
+  // Export
+  document.getElementById('imei-export-xlsx')?.addEventListener('click', () => exportImeiFiltered('xlsx'));
+  document.getElementById('imei-export-csv')?.addEventListener('click', () => exportImeiFiltered('csv'));
+};
+
+export const initImei = (appState) => {
+  wireImeiControls();
+  applyImeiGateUi(isInternalUnlocked(), false);
+  if (appState) appState.reloadImeiIfActive = () => {
+    if (isInternalUnlocked() && imeiState.analytics && document.getElementById('tab-imei')?.classList.contains('active')) {
+      renderImeiCharts(imeiState.analytics);
+    }
+  };
+};
+
+export const openImeiView = () => {
+  wireImeiControls();
+  applyImeiGateUi(isInternalUnlocked(), true);
+};
