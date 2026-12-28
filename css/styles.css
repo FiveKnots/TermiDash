@@ -2804,9 +2804,190 @@ input[type="date"].filter-input::-webkit-date-and-time-value {
   font-weight: 500;
 }
 
+.pdtt-daily-scroll {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  -webkit-overflow-scrolling: touch;
+}
+
+.pdtt-daily-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.pdtt-daily-table th,
+.pdtt-daily-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.pdtt-daily-table thead th {
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  text-align: left;
+}
+
+.pdtt-daily-table thead th.num,
+.pdtt-daily-table td.num {
+  text-align: right;
+  font-family: var(--font-mono);
+}
+
+.pdtt-daily-table thead th.pdtt-sh-dh { color: var(--blue); }
+.pdtt-daily-table thead th.pdtt-sh-pg { color: var(--accent); }
+.pdtt-daily-table thead th.pdtt-sh-sr { color: var(--green); }
+
+.pdtt-daily-table .pdtt-d-no {
+  width: 44px;
+  text-align: center;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.pdtt-daily-table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+.pdtt-daily-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.pdtt-daily-table td.strong {
+  font-weight: 700;
+  color: var(--text);
+}
+
 .pdtt-daily-foot td {
   background: var(--surface-3);
   border-top: 2px solid var(--border-2);
+  border-bottom: none;
+  padding: 10px 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+/* Mobile stacked daily summary cards (hidden on desktop, shown <= 768px) */
+.pdtt-daily-cards {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pdtt-daily-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.pdtt-daily-card-total {
+  background: var(--surface-2);
+  border-color: var(--border-2);
+}
+
+.pdtt-daily-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pdtt-daily-card-date {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pdtt-daily-card-day {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface-3);
+  color: var(--text-2);
+}
+
+.pdtt-daily-card-dt {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pdtt-daily-card-tot {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.pdtt-daily-card-tot-val {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pdtt-daily-card-tot-sub {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.pdtt-daily-card-shifts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.pdtt-daily-sh-box {
+  border-radius: var(--radius-sm);
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pdtt-daily-sh-dh { background: var(--blue-soft); }
+.pdtt-daily-sh-pg { background: var(--accent-soft); }
+.pdtt-daily-sh-sr { background: var(--green-soft); }
+
+.pdtt-daily-sh-lbl {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.pdtt-daily-sh-dh .pdtt-daily-sh-lbl { color: var(--blue); }
+.pdtt-daily-sh-pg .pdtt-daily-sh-lbl { color: var(--accent); }
+.pdtt-daily-sh-sr .pdtt-daily-sh-lbl { color: var(--green); }
+
+.pdtt-daily-sh-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pdtt-daily-sh-org {
+  font-size: 10.5px;
+  color: var(--text-dim);
 }
 
 /* ============================================================
@@ -2836,7 +3017,9 @@ html, body {
 .lookup-doc-card,
 .imei-upload-grid,
 .imei-dropzone,
-.pdtt-matrix-scroll {
+.pdtt-matrix-scroll,
+.pdtt-daily-scroll,
+.pdtt-daily-cards {
   min-width: 0;
   max-width: 100%;
 }
@@ -3038,6 +3221,8 @@ html, body {
   .pdtt-col-nip { min-width: 132px; font-size: 11px; }
   .pdtt-legend { gap: 5px; }
   .pdtt-shift-chip { font-size: 10.5px; padding: 3px 8px; }
+  .pdtt-daily-scroll { display: none; }
+  .pdtt-daily-cards { display: flex; }
 
   /* Pagination & Table Controls */
   .table-controls { width: 100%; }

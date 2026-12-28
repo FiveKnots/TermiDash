@@ -213,7 +213,7 @@ export const AbsenPdttView = () => {
             <p class="pdtt-roster-note">${ROSTER_NOTE_TEXT}</p>
           </section>
 
-          <!-- DAILY SHIFT SUMMARY TABLE -->
+          <!-- DAILY SHIFT SUMMARY TABLE (Desktop table + Mobile stacked cards) -->
           <section class="section-box" aria-label="Rekap Harian per Shift">
             <div class="section-header-row">
               <div>
@@ -221,24 +221,25 @@ export const AbsenPdttView = () => {
                 <p class="section-subtitle">Ringkasan jumlah dokumen rekam dan petugas aktif per hari pada masing-masing shift.</p>
               </div>
             </div>
-            <div class="table-wrap">
-              <table class="data-table pdtt-daily-table">
+            <div class="pdtt-daily-scroll">
+              <table class="pdtt-daily-table">
                 <thead>
                   <tr>
-                    <th class="num">No</th>
+                    <th class="pdtt-d-no">No</th>
                     <th>Tanggal</th>
                     <th>Hari</th>
-                    <th class="num">DH (Dok / Org)</th>
-                    <th class="num">PG (Dok / Org)</th>
-                    <th class="num">SR (Dok / Org)</th>
+                    <th class="num pdtt-sh-dh">DH (Dok / Org)</th>
+                    <th class="num pdtt-sh-pg">PG (Dok / Org)</th>
+                    <th class="num pdtt-sh-sr">SR (Dok / Org)</th>
                     <th class="num">Petugas Aktif</th>
-                    <th class="num">Total Dokumen</th>
+                    <th class="num">Total Dok</th>
                   </tr>
                 </thead>
                 <tbody id="pdtt-daily-tbody"></tbody>
                 <tfoot id="pdtt-daily-tfoot"></tfoot>
               </table>
             </div>
+            <div id="pdtt-daily-cards" class="pdtt-daily-cards" aria-label="Ringkasan harian per shift (tampilan mobile)"></div>
           </section>
 
         </div>
@@ -529,15 +530,22 @@ const renderPdttReport = () => {
     `;
   }
 
-  // Render daily summary table
+  // Render daily summary table (desktop) + compact stacked cards (mobile)
   const dailyTbody = document.getElementById('pdtt-daily-tbody');
   const dailyTfoot = document.getElementById('pdtt-daily-tfoot');
+  const dailyCards = document.getElementById('pdtt-daily-cards');
   const dailyRows = resp.dailyTotals || [];
+
+  const totDh = dailyRows.reduce((s, d) => s + (d.dh || 0), 0);
+  const totPg = dailyRows.reduce((s, d) => s + (d.pg || 0), 0);
+  const totSr = dailyRows.reduce((s, d) => s + (d.sr || 0), 0);
+  const totAll = dailyRows.reduce((s, d) => s + (d.total || 0), 0);
+  const uniqOfficers = resp.officers?.length || 0;
 
   if (dailyTbody) {
     dailyTbody.innerHTML = dailyRows.map((d, idx) => `
       <tr>
-        <td class="num">${idx + 1}</td>
+        <td class="pdtt-d-no">${idx + 1}</td>
         <td class="mono">${esc(fmtFullDateId(d.date))}</td>
         <td>${esc(fmtDayNameId(d.date))}</td>
         <td class="num">${fmtNum(d.dh)} <span class="pdtt-org-muted">/ ${fmtNum(d.dhOfficers || 0)} org</span></td>
@@ -550,20 +558,80 @@ const renderPdttReport = () => {
   }
 
   if (dailyTfoot) {
-    const totDh = dailyRows.reduce((s, d) => s + (d.dh || 0), 0);
-    const totPg = dailyRows.reduce((s, d) => s + (d.pg || 0), 0);
-    const totSr = dailyRows.reduce((s, d) => s + (d.sr || 0), 0);
-    const totAll = dailyRows.reduce((s, d) => s + (d.total || 0), 0);
     dailyTfoot.innerHTML = `
       <tr class="pdtt-daily-foot">
-        <td colspan="3"><strong>Grand Total (${dates.length} Hari)</strong></td>
-        <td class="num"><strong>${fmtNum(totDh)}</strong></td>
-        <td class="num"><strong>${fmtNum(totPg)}</strong></td>
-        <td class="num"><strong>${fmtNum(totSr)}</strong></td>
-        <td class="num"><strong>${fmtNum(resp.officers?.length || 0)} unik</strong></td>
-        <td class="num"><strong>${fmtNum(totAll)}</strong></td>
+        <td colspan="3">Grand Total (${dates.length} Hari)</td>
+        <td class="num">${fmtNum(totDh)}</td>
+        <td class="num">${fmtNum(totPg)}</td>
+        <td class="num">${fmtNum(totSr)}</td>
+        <td class="num">${fmtNum(uniqOfficers)} unik</td>
+        <td class="num">${fmtNum(totAll)}</td>
       </tr>
     `;
+  }
+
+  if (dailyCards) {
+    const cardsHtml = dailyRows.map((d) => `
+      <article class="pdtt-daily-card">
+        <div class="pdtt-daily-card-head">
+          <div class="pdtt-daily-card-date">
+            <span class="pdtt-daily-card-day">${esc(fmtDayNameId(d.date))}</span>
+            <span class="pdtt-daily-card-dt">${esc(fmtFullDateId(d.date))}</span>
+          </div>
+          <div class="pdtt-daily-card-tot">
+            <span class="pdtt-daily-card-tot-val">${fmtNum(d.total)} dok</span>
+            <span class="pdtt-daily-card-tot-sub">${fmtNum(d.activeOfficers || 0)} petugas aktif</span>
+          </div>
+        </div>
+        <div class="pdtt-daily-card-shifts">
+          <div class="pdtt-daily-sh-box pdtt-daily-sh-dh">
+            <span class="pdtt-daily-sh-lbl">DH</span>
+            <span class="pdtt-daily-sh-val">${fmtNum(d.dh)}</span>
+            <span class="pdtt-daily-sh-org">${fmtNum(d.dhOfficers || 0)} org</span>
+          </div>
+          <div class="pdtt-daily-sh-box pdtt-daily-sh-pg">
+            <span class="pdtt-daily-sh-lbl">PG</span>
+            <span class="pdtt-daily-sh-val">${fmtNum(d.pg)}</span>
+            <span class="pdtt-daily-sh-org">${fmtNum(d.pgOfficers || 0)} org</span>
+          </div>
+          <div class="pdtt-daily-sh-box pdtt-daily-sh-sr">
+            <span class="pdtt-daily-sh-lbl">SR</span>
+            <span class="pdtt-daily-sh-val">${fmtNum(d.sr)}</span>
+            <span class="pdtt-daily-sh-org">${fmtNum(d.srOfficers || 0)} org</span>
+          </div>
+        </div>
+      </article>
+    `).join('');
+
+    const totalCardHtml = `
+      <article class="pdtt-daily-card pdtt-daily-card-total">
+        <div class="pdtt-daily-card-head">
+          <div class="pdtt-daily-card-date">
+            <span class="pdtt-daily-card-dt">Grand Total (${dates.length} Hari)</span>
+          </div>
+          <div class="pdtt-daily-card-tot">
+            <span class="pdtt-daily-card-tot-val">${fmtNum(totAll)} dok</span>
+            <span class="pdtt-daily-card-tot-sub">${fmtNum(uniqOfficers)} petugas unik</span>
+          </div>
+        </div>
+        <div class="pdtt-daily-card-shifts">
+          <div class="pdtt-daily-sh-box pdtt-daily-sh-dh">
+            <span class="pdtt-daily-sh-lbl">TOTAL DH</span>
+            <span class="pdtt-daily-sh-val">${fmtNum(totDh)}</span>
+          </div>
+          <div class="pdtt-daily-sh-box pdtt-daily-sh-pg">
+            <span class="pdtt-daily-sh-lbl">TOTAL PG</span>
+            <span class="pdtt-daily-sh-val">${fmtNum(totPg)}</span>
+          </div>
+          <div class="pdtt-daily-sh-box pdtt-daily-sh-sr">
+            <span class="pdtt-daily-sh-lbl">TOTAL SR</span>
+            <span class="pdtt-daily-sh-val">${fmtNum(totSr)}</span>
+          </div>
+        </div>
+      </article>
+    `;
+
+    dailyCards.innerHTML = cardsHtml + totalCardHtml;
   }
 };
 
@@ -1201,6 +1269,8 @@ const syncAuthUI = (reason = '') => {
     if (mt) mt.innerHTML = '';
     const dt = document.getElementById('pdtt-daily-tbody');
     if (dt) dt.innerHTML = '';
+    const dc = document.getElementById('pdtt-daily-cards');
+    if (dc) dc.innerHTML = '';
     setStatusBadge('Terkunci', '');
     if (reason) {
       const errEl = document.getElementById('pdtt-login-error');
