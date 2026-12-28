@@ -1,23 +1,20 @@
 /**
- * TermiDash IMEI — ImeiApiProxy.gs
+ * TermiDash IMEI — ImeiApiProxy.gs (v2 — Monthly-Sharded Drive Store)
  * ---------------------------------------------------------------------------
  * Private Backend API Proxy + Chunked Excel Upload/Merge Engine untuk
  * spreadsheet "TermiDash IMEI Live Database" (Restricted / Private).
  *
- * Fitur:
- *   1. Spreadsheet tetap RESTRICTED (Private — hanya pemilik/admin).
- *   2. Autentikasi server-side via Script Properties + token sesi HMAC-SHA256
- *      berumur 8 jam + rate-limit anti brute-force + tab privat AUDIT_LOG.
- *   3. Upload Excel per-chunk dari web (upload_start -> upload_chunk ->
- *      upload_commit) yang otomatis:
- *        - Merge anti-duplikat (atau Replace) ke DATA REKAM IMEI (13 kolom)
- *          dan DATA PENETAPAN REGIM (29 kolom), termasuk menjaga unit kembar
- *          dalam 1 QR Code dan leading zero kolom identitas/dokumen.
- *        - Menghitung ulang & memperbarui tab REKAP secara otomatis.
- *        - Membangun Drive Fast Index (.json.gz) privat agar semua perangkat
- *          (HP/laptop lain) langsung sinkron dalam ~1-2 detik.
- *   4. Versioned sync: klien cek `meta` (~500 byte); bila versi server sama
- *      dengan IndexedDB lokal, tidak perlu mengunduh ulang data.
+ * Arsitektur v2 (Anti-Timeout & Anti-Batas 50 MB / 10 Juta Sel):
+ *   1. Penyimpanan Fast Index dipecah PER BULAN (imei_shard_YYYY-MM.json.gz)
+ *      di Google Drive privat + Manifest ringan (<4 KB) di Script Properties.
+ *      Upload 1 bulan baru hanya memproses shard bulan tersebut (~3-15 detik),
+ *      tidak lagi membaca/menulis ulang ratusan ribu baris bulan lain.
+ *   2. Penulisan ke Google Sheet bersifat INCREMENTAL APPEND (hanya menambah
+ *      baris baru tanpa clearContents seluruh sheet) dan otomatis menjaga
+ *      kapasitas di bawah batas 10 juta sel Google Sheets.
+ *   3. Tab REKAP dihitung instan dari statistik manifest bulanan (0,1 detik).
+ *   4. Sinkronisasi perangkat klien bersifat incremental per bulan (`fetch_month`):
+ *      HP/laptop hanya mengunduh bulan baru atau bulan yang berubah versinya.
  */
 
 var TDI_CONFIG = {
@@ -29,11 +26,12 @@ var TDI_CONFIG = {
   TIMEZONE: 'Asia/Jakarta',
   WIB_OFFSET_MS: 7 * 3600 * 1000,
   TOKEN_TTL_SEC: 8 * 3600,
-  CACHE_TTL_SEC: 21600,
   RATE_LIMIT_MAX_FAILS: 12,
   RATE_LIMIT_WINDOW_SEC: 900,
-  WRITE_CHUNK_ROWS: 20000,
-  BUNDLE_FILE_NAME: 'termidash_imei_bundle_v1.json.gz'
+  READ_CHUNK_ROWS: 40000,
+  WRITE_CHUNK_ROWS: 15000,
+  MAX_SHEET_CELLS: 9200000,
+  SHARD_PREFIX: 'termidash_imei_shard_'
 };
 
 var TDI_REKAM_HEADERS = [
@@ -101,13 +99,14 @@ function menuSetImeiApiCredentials_() {
   var r2 = ui.prompt('Login Web API IMEI (2/2)', 'Masukkan Password (samakan dengan Commodity agar 1x login langsung buka semua tab):', ui.ButtonSet.OK_CANCEL);
   if (r2.getSelectedButton() !== ui.Button.OK) return;
   var msg = setImeiApiCredentials(r1.getResponseText(), r2.getResponseText());
-  ui.alert(msg + '\n\nLangkah berikutnya: klik "Bangun Index Cepat & Update REKAP", lalu Deploy -> New deployment -> Web app (Execute as: Me, Who has access: Anyone).');
+  ui.alert(msg + '\n\nLangkah berikutnya: klik "Bangun Index Cepat & Update REKAP", lalu Deploy -> Manage deployments -> Edit -> New version -> Deploy.');
 }
 
 function menuRebuildImeiIndex_() {
   var res = rebuildImeiFastIndex();
   SpreadsheetApp.getUi().alert(
-    'Index Cepat IMEI & tab REKAP selesai diperbarui!\n\n' +
+    'Index Cepat Bulanan (v2) & tab REKAP selesai diperbarui!\n\n' +
+    'Jumlah Bulan (Shards): ' + (res.months ? res.months.length : 0) + '\n' +
     'Data Rekam IMEI: ' + res.rekamCount + ' baris\n' +
     'Data Penetapan REGIM: ' + res.penetapanCount + ' baris\n' +
     'Periode: ' + (res.minDate || '-') + ' s.d. ' + (res.maxDate || '-')
@@ -123,13 +122,15 @@ function menuRevokeImeiSessions_() {
 // ---------------------------------------------------------------------------
 
 function doGet() {
-  var props = PropertiesService.getScriptProperties();
+  var manifest = tdiReadManifest_();
+  var monthList = manifest && manifest.months ? Object.keys(manifest.months).sort() : [];
   return tdiJson_({
     ok: true,
     service: 'TermiDash IMEI Private API',
-    version: 1,
-    fastIndex: Boolean(props.getProperty('IMEI_BUNDLE_FILE_ID')),
-    dataVersion: props.getProperty('IMEI_DATA_VER') || '0',
+    version: 2,
+    sharded: Boolean(manifest),
+    months: monthList.length,
+    dataVersion: manifest ? String(manifest.dataVersion || '0') : '0',
     status: 'ready'
   });
 }
@@ -154,7 +155,8 @@ function doPost(e) {
     }
 
     if (action === 'meta') return tdiJson_(tdiHandleMeta_());
-    if (action === 'fetch_bundle') return tdiJson_(tdiHandleFetchBundle_(req, session.u));
+    if (action === 'fetch_month') return tdiJson_(tdiHandleFetchMonth_(req));
+    if (action === 'fetch_bundle') return tdiJson_(tdiHandleFetchBundleCompat_(req));
     if (action === 'upload_start') return tdiJson_(tdiHandleUploadStart_(req, session.u));
     if (action === 'upload_chunk') return tdiJson_(tdiHandleUploadChunk_(req));
     if (action === 'upload_commit') return tdiJson_(tdiHandleUploadCommit_(req, session.u));
@@ -258,12 +260,13 @@ function tdiHandleLogin_(req) {
 
   cache.remove('tdi_fail_count');
   var signed = tdiSignToken_(expUser);
+  var manifest = tdiReadManifest_();
   return {
     ok: true,
     token: signed.token,
     username: expUser,
     expiresAt: signed.expiresAt,
-    meta: tdiReadCachedMeta_()
+    meta: manifest ? tdiBuildMetaFromManifest_(manifest) : null
   };
 }
 
@@ -274,16 +277,15 @@ function tdiNowWib_() {
     ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds());
 }
 
-function tdiAppendAudit_(user, action, detail, count) {
+function tdiAppendAudit_(ss, user, action, detail, count) {
   try {
-    var ss = tdiGetSpreadsheet_();
     var sh = ss.getSheetByName(TDI_CONFIG.AUDIT_SHEET);
     if (!sh) {
       sh = ss.insertSheet(TDI_CONFIG.AUDIT_SHEET);
       sh.appendRow(['Timestamp (WIB)', 'User', 'Action', 'Detail', 'Results']);
       sh.setFrozenRows(1);
     }
-    sh.appendRow([tdiNowWib_(), String(user || '-'), String(action || '-'), String(detail || '-').slice(0, 200), Number(count || 0)]);
+    sh.appendRow([tdiNowWib_(), String(user || '-'), String(action || '-'), String(detail || '-').slice(0, 220), Number(count || 0)]);
   } catch (_) {}
 }
 
@@ -327,6 +329,10 @@ function tdiIsoDate_(v) {
   var mId = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
   if (mId) return mId[3] + '-' + (mId[2].length === 1 ? '0' + mId[2] : mId[2]) + '-' + (mId[1].length === 1 ? '0' + mId[1] : mId[1]);
   return '';
+}
+
+function tdiMonthKey_(isoDate) {
+  return (isoDate && isoDate.length >= 7) ? isoDate.slice(0, 7) : 'unknown';
 }
 
 function tdiNum_(v) {
@@ -406,49 +412,22 @@ function tdiReadDriveGzipById_(fileId) {
   }
 }
 
-function tdiWriteSheetRows_(ss, sheetName, headers, rows, textCols1Based) {
-  var sh = ss.getSheetByName(sheetName);
-  if (!sh) sh = ss.insertSheet(sheetName);
-  sh.clearContents();
-
-  var totalRows = rows.length + 1;
-  if (sh.getMaxRows() < totalRows) {
-    sh.insertRowsAfter(sh.getMaxRows(), totalRows - sh.getMaxRows());
-  }
-  if (sh.getMaxColumns() < headers.length) {
-    sh.insertColumnsAfter(sh.getMaxColumns(), headers.length - sh.getMaxColumns());
-  }
-
-  sh.getRange(1, 1, 1, headers.length).setValues([headers]);
-  sh.setFrozenRows(1);
-
-  if (rows.length > 0) {
-    for (var c = 0; c < textCols1Based.length; c++) {
-      sh.getRange(2, textCols1Based[c], rows.length, 1).setNumberFormat('@');
-    }
-    var chunk = TDI_CONFIG.WRITE_CHUNK_ROWS;
-    for (var s = 0; s < rows.length; s += chunk) {
-      var slice = rows.slice(s, Math.min(rows.length, s + chunk));
-      sh.getRange(2 + s, 1, slice.length, headers.length).setValues(slice);
-    }
-  }
-}
-
-function tdiUpdateRekapSheet_(ss, rekamRows, penRows) {
-  var totalHkt = 0;
-  var bebasAwal = 0;
-  var potensiBayar = 0;
+function tdiComputeMonthRekap_(rekamRows, penRows) {
+  var totalHkt = 0, bebasAwal = 0, potensiBayar = 0;
+  var minDate = '', maxDate = '';
+  var scan = function (d) {
+    if (!d) return;
+    if (!minDate || d < minDate) minDate = d;
+    if (!maxDate || d > maxDate) maxDate = d;
+  };
   for (var i = 0; i < rekamRows.length; i++) {
     if (rekamRows[i][10]) totalHkt++;
     if (rekamRows[i][11]) totalHkt++;
     if (String(rekamRows[i][8] || '').toUpperCase() === 'PEMBEBASAN') bebasAwal++;
     else potensiBayar++;
+    scan(tdiIsoDate_(rekamRows[i][2]));
   }
-
-  var hasRef = 0;
-  var noRef = 0;
-  var over500 = 0;
-  var under500 = 0;
+  var hasRef = 0, noRef = 0, over500 = 0, under500 = 0;
   for (var j = 0; j < penRows.length; j++) {
     var ref = String(penRows[j][24] || '').toUpperCase();
     if (ref && ref !== 'TIDAK ADA REFERENSI HARGA') hasRef++;
@@ -456,12 +435,103 @@ function tdiUpdateRekapSheet_(ss, rekamRows, penRows) {
     var usd = tdiNum_(penRows[j][23]);
     if (usd > 500) over500++;
     else if (usd > 0) under500++;
+    scan(tdiIsoDate_(penRows[j][9]) || tdiIsoDate_(penRows[j][11]));
+  }
+  return {
+    minDate: minDate,
+    maxDate: maxDate,
+    rekap: {
+      totalHkt: totalHkt,
+      bebasAwal: bebasAwal,
+      potensiBayar: potensiBayar,
+      hasRef: hasRef,
+      noRef: noRef,
+      over500: over500,
+      under500: under500
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Manifest Management (Script Properties — <4 KB!)
+// ---------------------------------------------------------------------------
+
+function tdiReadManifest_() {
+  var raw = PropertiesService.getScriptProperties().getProperty('IMEI_MANIFEST_JSON');
+  if (!raw) return null;
+  try {
+    var m = JSON.parse(raw);
+    return (m && m.months) ? m : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function tdiSaveManifest_(manifest) {
+  var props = PropertiesService.getScriptProperties();
+  var meta = tdiBuildMetaFromManifest_(manifest);
+  props.setProperties({
+    IMEI_MANIFEST_JSON: JSON.stringify(manifest),
+    IMEI_DATA_VER: String(manifest.dataVersion || '1'),
+    IMEI_META_JSON: JSON.stringify(meta)
+  });
+  return meta;
+}
+
+function tdiBuildMetaFromManifest_(manifest) {
+  var rekamTotal = 0, penTotal = 0;
+  var minDate = '', maxDate = '';
+  var monthsArr = [];
+  var keys = Object.keys(manifest.months || {}).sort();
+  for (var i = 0; i < keys.length; i++) {
+    var ym = keys[i];
+    var info = manifest.months[ym];
+    rekamTotal += Number(info.rekamCount || 0);
+    penTotal += Number(info.penCount || 0);
+    if (info.minDate && (!minDate || info.minDate < minDate)) minDate = info.minDate;
+    if (info.maxDate && (!maxDate || info.maxDate > maxDate)) maxDate = info.maxDate;
+    monthsArr.push({
+      ym: ym,
+      ver: String(info.ver || '1'),
+      rekamCount: Number(info.rekamCount || 0),
+      penCount: Number(info.penCount || 0),
+      minDate: info.minDate || '',
+      maxDate: info.maxDate || ''
+    });
+  }
+  return {
+    ok: true,
+    version: 2,
+    dataVersion: String(manifest.dataVersion || '1'),
+    rekamCount: rekamTotal,
+    penetapanCount: penTotal,
+    minDate: minDate,
+    maxDate: maxDate,
+    updatedAt: manifest.updatedAt || tdiNowWib_(),
+    months: monthsArr
+  };
+}
+
+function tdiUpdateRekapFromManifest_(ss, manifest, sheetNote) {
+  var totalHkt = 0, bebasAwal = 0, potensiBayar = 0;
+  var hasRef = 0, noRef = 0, over500 = 0, under500 = 0, totalPax = 0;
+  var keys = Object.keys(manifest.months || {});
+  for (var i = 0; i < keys.length; i++) {
+    var info = manifest.months[keys[i]];
+    var rk = info.rekap || {};
+    totalPax += Number(info.rekamCount || 0);
+    totalHkt += Number(rk.totalHkt || 0);
+    bebasAwal += Number(rk.bebasAwal || 0);
+    potensiBayar += Number(rk.potensiBayar || 0);
+    hasRef += Number(rk.hasRef || 0);
+    noRef += Number(rk.noRef || 0);
+    over500 += Number(rk.over500 || 0);
+    under500 += Number(rk.under500 || 0);
   }
 
   var pct = function (a, b) { return b > 0 ? ((a / b) * 100).toFixed(2) + '%' : '-'; };
   var totalPenEval = hasRef + noRef;
   var totalPriceEval = over500 + under500;
-  var totalPax = rekamRows.length;
 
   var rekapRows = [
     ['keterangan', 'jumlah', 'persentase'],
@@ -473,7 +543,8 @@ function tdiUpdateRekapSheet_(ss, rekamRows, penRows) {
     ['Total Penumpang', totalPax, '-'],
     ['Pembebasan Langsung', bebasAwal, pct(bebasAwal, totalPax)],
     ['Potensi Bayar / Penelitian', potensiBayar, pct(potensiBayar, totalPax)],
-    ['Terakhir Diperbarui (WIB)', tdiNowWib_(), '-']
+    ['Jumlah Bulan Tersimpan (Shards)', keys.length, '-'],
+    ['Terakhir Diperbarui (WIB)', tdiNowWib_(), sheetNote || 'Sinkron']
   ];
 
   var sh = ss.getSheetByName(TDI_CONFIG.REKAP_SHEET);
@@ -484,134 +555,392 @@ function tdiUpdateRekapSheet_(ss, rekamRows, penRows) {
 }
 
 // ---------------------------------------------------------------------------
-// Fast Index Builder & Metadata
+// Safe Sheet Helpers (Trim Empty Columns + Incremental Append)
 // ---------------------------------------------------------------------------
 
-function tdiReadCachedMeta_() {
-  var props = PropertiesService.getScriptProperties();
-  var raw = props.getProperty('IMEI_META_JSON');
-  if (!raw) return null;
-  try { return JSON.parse(raw); } catch (_) { return null; }
+function tdiTrimUnusedColumns_(sh, neededCols) {
+  try {
+    var maxCols = sh.getMaxColumns();
+    if (maxCols > neededCols) {
+      sh.deleteColumns(neededCols + 1, maxCols - neededCols);
+    }
+  } catch (_) {}
 }
+
+function tdiEstimateSpreadsheetCells_(ss) {
+  var total = 0;
+  var sheets = ss.getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    total += sheets[i].getMaxRows() * sheets[i].getMaxColumns();
+  }
+  return total;
+}
+
+function tdiAppendSheetRows_(ss, sheetName, headers, newRows, textCols1Based) {
+  if (!newRows || !newRows.length) return true;
+  var sh = ss.getSheetByName(sheetName);
+  if (!sh) {
+    sh = ss.insertSheet(sheetName);
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sh.setFrozenRows(1);
+  }
+  tdiTrimUnusedColumns_(sh, headers.length);
+
+  var lastRow = Math.max(1, sh.getLastRow());
+  var neededExtraRows = Math.max(0, (lastRow + newRows.length) - sh.getMaxRows());
+  var projectedCells = tdiEstimateSpreadsheetCells_(ss) + neededExtraRows * headers.length;
+  if (projectedCells > TDI_CONFIG.MAX_SHEET_CELLS) {
+    return false; // Mendekati batas 10 juta sel Google Sheets — aman di Drive Shards privat
+  }
+
+  if (neededExtraRows > 0) {
+    sh.insertRowsAfter(sh.getMaxRows(), neededExtraRows);
+  }
+
+  var startRow = lastRow + 1;
+  // Format teks hanya untuk kolom berisiko leading zero pada baris baru saja (cepat!)
+  for (var c = 0; c < textCols1Based.length; c++) {
+    sh.getRange(startRow, textCols1Based[c], newRows.length, 1).setNumberFormat('@');
+  }
+
+  var chunk = TDI_CONFIG.WRITE_CHUNK_ROWS;
+  for (var s = 0; s < newRows.length; s += chunk) {
+    var slice = newRows.slice(s, Math.min(newRows.length, s + chunk));
+    sh.getRange(startRow + s, 1, slice.length, headers.length).setValues(slice);
+  }
+  return true;
+}
+
+function tdiReplaceSheetRows_(ss, sheetName, headers, rows, textCols1Based) {
+  var sh = ss.getSheetByName(sheetName);
+  if (!sh) sh = ss.insertSheet(sheetName);
+  tdiTrimUnusedColumns_(sh, headers.length);
+  sh.clearContents();
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]);
+  sh.setFrozenRows(1);
+  if (!rows.length) return true;
+
+  var projectedCells = tdiEstimateSpreadsheetCells_(ss) + Math.max(0, (rows.length + 1) - sh.getMaxRows()) * headers.length;
+  if (projectedCells > TDI_CONFIG.MAX_SHEET_CELLS) return false;
+
+  if (sh.getMaxRows() < rows.length + 1) {
+    sh.insertRowsAfter(sh.getMaxRows(), (rows.length + 1) - sh.getMaxRows());
+  }
+  for (var c = 0; c < textCols1Based.length; c++) {
+    sh.getRange(2, textCols1Based[c], rows.length, 1).setNumberFormat('@');
+  }
+  var chunk = TDI_CONFIG.WRITE_CHUNK_ROWS;
+  for (var s = 0; s < rows.length; s += chunk) {
+    var slice = rows.slice(s, Math.min(rows.length, s + chunk));
+    sh.getRange(2 + s, 1, slice.length, headers.length).setValues(slice);
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Per-Month Merge Helper
+// ---------------------------------------------------------------------------
+
+function tdiMergeMonthData_(existingRekam, incomingRekam, existingPen, incomingPen) {
+  var rekamMap = Object.create(null);
+  var rekamOrder = [];
+  for (var er = 0; er < existingRekam.length; er++) {
+    var rk = tdiRekamKey_(existingRekam[er]);
+    if (!rekamMap[rk]) rekamOrder.push(rk);
+    rekamMap[rk] = existingRekam[er];
+  }
+  var rekamAddedRows = [];
+  var rekamUpdated = 0;
+  for (var ir = 0; ir < incomingRekam.length; ir++) {
+    var ink = tdiRekamKey_(incomingRekam[ir]);
+    if (rekamMap[ink]) {
+      var prevR = rekamMap[ink];
+      if (!prevR[12] && incomingRekam[ir][12]) {
+        rekamMap[ink] = incomingRekam[ir];
+        rekamUpdated++;
+      } else if (incomingRekam[ir][12] || !prevR[12]) {
+        rekamMap[ink] = incomingRekam[ir];
+        rekamUpdated++;
+      }
+    } else {
+      rekamOrder.push(ink);
+      rekamMap[ink] = incomingRekam[ir];
+      rekamAddedRows.push(incomingRekam[ir]);
+    }
+  }
+  var finalRekam = [];
+  for (var fr = 0; fr < rekamOrder.length; fr++) finalRekam.push(rekamMap[rekamOrder[fr]]);
+  finalRekam.sort(function (a, b) {
+    var da = tdiIsoDate_(a[2]), db = tdiIsoDate_(b[2]);
+    if (db !== da) return db > da ? 1 : -1;
+    return String(b[4] || '').localeCompare(String(a[4] || ''));
+  });
+
+  var penMap = Object.create(null);
+  var penOrder = [];
+  var exPenKeyed = tdiAssignPenKeys_(existingPen);
+  for (var ep = 0; ep < exPenKeyed.length; ep++) {
+    if (!penMap[exPenKeyed[ep].key]) penOrder.push(exPenKeyed[ep].key);
+    penMap[exPenKeyed[ep].key] = exPenKeyed[ep].row;
+  }
+  var penAddedRows = [];
+  var penUpdated = 0;
+  var inPenKeyed = tdiAssignPenKeys_(incomingPen);
+  for (var ip = 0; ip < inPenKeyed.length; ip++) {
+    var pk = inPenKeyed[ip].key;
+    if (penMap[pk]) {
+      penMap[pk] = inPenKeyed[ip].row;
+      penUpdated++;
+    } else {
+      penOrder.push(pk);
+      penMap[pk] = inPenKeyed[ip].row;
+      penAddedRows.push(inPenKeyed[ip].row);
+    }
+  }
+  var finalPen = [];
+  for (var fp = 0; fp < penOrder.length; fp++) finalPen.push(penMap[penOrder[fp]]);
+  finalPen.sort(function (a, b) {
+    var da = tdiIsoDate_(a[9]) || tdiIsoDate_(a[11]);
+    var db = tdiIsoDate_(b[9]) || tdiIsoDate_(b[11]);
+    if (db !== da) return db > da ? 1 : -1;
+    return String(b[12] || '').localeCompare(String(a[12] || ''));
+  });
+
+  return {
+    finalRekam: finalRekam,
+    finalPen: finalPen,
+    rekamAddedRows: rekamAddedRows,
+    rekamUpdated: rekamUpdated,
+    penAddedRows: penAddedRows,
+    penUpdated: penUpdated
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Fast Index Builder (Chunked Sheet Read -> Monthly Drive Shards)
+// ---------------------------------------------------------------------------
 
 function rebuildImeiFastIndex() {
   var ss = tdiGetSpreadsheet_();
   var rekamSh = ss.getSheetByName(TDI_CONFIG.REKAM_SHEET);
   var penSh = ss.getSheetByName(TDI_CONFIG.PENETAPAN_SHEET);
 
-  var rekamRows = (rekamSh && rekamSh.getLastRow() >= 2)
-    ? rekamSh.getRange(2, 1, rekamSh.getLastRow() - 1, 13).getDisplayValues().map(tdiNormalizeRekamArr_)
-    : [];
-  var penRows = (penSh && penSh.getLastRow() >= 2)
-    ? penSh.getRange(2, 1, penSh.getLastRow() - 1, 29).getValues().map(tdiNormalizePenArr_)
-    : [];
+  if (rekamSh) tdiTrimUnusedColumns_(rekamSh, 13);
+  if (penSh) tdiTrimUnusedColumns_(penSh, 29);
 
-  tdiUpdateRekapSheet_(ss, rekamRows, penRows);
-  return tdiPersistBundle_(rekamRows, penRows);
-}
+  var byMonthRekam = Object.create(null);
+  var byMonthPen = Object.create(null);
+  var readChunk = TDI_CONFIG.READ_CHUNK_ROWS;
 
-function tdiPersistBundle_(rekamRows, penRows) {
-  var minDate = '';
-  var maxDate = '';
-  var scanDate = function (d) {
-    if (!d) return;
-    if (!minDate || d < minDate) minDate = d;
-    if (!maxDate || d > maxDate) maxDate = d;
-  };
-  for (var i = 0; i < rekamRows.length; i++) scanDate(tdiIsoDate_(rekamRows[i][2]));
-  for (var j = 0; j < penRows.length; j++) scanDate(tdiIsoDate_(penRows[j][9]) || tdiIsoDate_(penRows[j][11]));
+  if (rekamSh && rekamSh.getLastRow() >= 2) {
+    var lastR = rekamSh.getLastRow();
+    for (var rStart = 2; rStart <= lastR; rStart += readChunk) {
+      var nRows = Math.min(readChunk, lastR - rStart + 1);
+      var vals = rekamSh.getRange(rStart, 1, nRows, 13).getDisplayValues();
+      for (var i = 0; i < vals.length; i++) {
+        var row = tdiNormalizeRekamArr_(vals[i]);
+        if (!row[5] && !row[1] && !row[3] && !row[10]) continue;
+        var ym = tdiMonthKey_(tdiIsoDate_(row[2]) || tdiIsoDate_(row[4]));
+        if (!byMonthRekam[ym]) byMonthRekam[ym] = [];
+        byMonthRekam[ym].push(row);
+      }
+    }
+  }
 
+  if (penSh && penSh.getLastRow() >= 2) {
+    var lastP = penSh.getLastRow();
+    for (var pStart = 2; pStart <= lastP; pStart += readChunk) {
+      var pRows = Math.min(readChunk, lastP - pStart + 1);
+      var pVals = penSh.getRange(pStart, 1, pRows, 29).getValues();
+      for (var j = 0; j < pVals.length; j++) {
+        var prow = tdiNormalizePenArr_(pVals[j]);
+        if (!prow[1] && !prow[2] && !prow[14]) continue;
+        var pym = tdiMonthKey_(tdiIsoDate_(prow[9]) || tdiIsoDate_(prow[11]) || tdiIsoDate_(prow[10]));
+        if (!byMonthPen[pym]) byMonthPen[pym] = [];
+        byMonthPen[pym].push(prow);
+      }
+    }
+  }
+
+  // Trash old shards & legacy monolithic bundle
   var props = PropertiesService.getScriptProperties();
-  var nextVer = String((Number(props.getProperty('IMEI_DATA_VER') || '0') || 0) + 1);
-  var meta = {
-    ok: true,
-    dataVersion: nextVer,
-    rekamCount: rekamRows.length,
-    penetapanCount: penRows.length,
-    minDate: minDate,
-    maxDate: maxDate,
-    updatedAt: tdiNowWib_()
+  var oldManifest = tdiReadManifest_();
+  var oldMonolithId = props.getProperty('IMEI_BUNDLE_FILE_ID');
+  if (oldMonolithId) {
+    try { DriveApp.getFileById(oldMonolithId).setTrashed(true); } catch (_) {}
+    props.deleteProperty('IMEI_BUNDLE_FILE_ID');
+  }
+
+  var allMonthsSet = Object.create(null);
+  Object.keys(byMonthRekam).forEach(function (k) { allMonthsSet[k] = true; });
+  Object.keys(byMonthPen).forEach(function (k) { allMonthsSet[k] = true; });
+  var monthKeys = Object.keys(allMonthsSet).sort();
+
+  var nextDataVer = String((Number(props.getProperty('IMEI_DATA_VER') || '0') || 0) + 1);
+  var newManifest = {
+    version: 2,
+    dataVersion: nextDataVer,
+    updatedAt: tdiNowWib_(),
+    months: {}
   };
 
-  var bundle = {
-    version: 1,
-    meta: meta,
-    rekamHeaders: TDI_REKAM_HEADERS,
-    rekamRows: rekamRows,
-    penetapanHeaders: TDI_PENETAPAN_HEADERS,
-    penetapanRows: penRows
-  };
+  for (var m = 0; m < monthKeys.length; m++) {
+    var ymKey = monthKeys[m];
+    var merged = tdiMergeMonthData_([], byMonthRekam[ymKey] || [], [], byMonthPen[ymKey] || []);
+    var stats = tdiComputeMonthRekap_(merged.finalRekam, merged.finalPen);
+    var oldShardId = (oldManifest && oldManifest.months && oldManifest.months[ymKey])
+      ? oldManifest.months[ymKey].fileId
+      : null;
 
-  var oldId = props.getProperty('IMEI_BUNDLE_FILE_ID');
-  var newId = tdiWriteDriveGzip_(TDI_CONFIG.BUNDLE_FILE_NAME, bundle, oldId);
+    var shardObj = {
+      version: 2,
+      ym: ymKey,
+      rekamRows: merged.finalRekam,
+      penetapanRows: merged.finalPen
+    };
+    var fileId = tdiWriteDriveGzip_(TDI_CONFIG.SHARD_PREFIX + ymKey + '.json.gz', shardObj, oldShardId);
+    newManifest.months[ymKey] = {
+      fileId: fileId,
+      ver: nextDataVer,
+      rekamCount: merged.finalRekam.length,
+      penCount: merged.finalPen.length,
+      minDate: stats.minDate,
+      maxDate: stats.maxDate,
+      rekap: stats.rekap
+    };
+  }
 
-  props.setProperties({
-    IMEI_BUNDLE_FILE_ID: newId,
-    IMEI_DATA_VER: nextVer,
-    IMEI_META_JSON: JSON.stringify(meta)
-  });
+  // Trash any old month shard no longer present
+  if (oldManifest && oldManifest.months) {
+    Object.keys(oldManifest.months).forEach(function (oldYm) {
+      if (!newManifest.months[oldYm] && oldManifest.months[oldYm].fileId) {
+        try { DriveApp.getFileById(oldManifest.months[oldYm].fileId).setTrashed(true); } catch (_) {}
+      }
+    });
+  }
 
+  var meta = tdiSaveManifest_(newManifest);
+  tdiUpdateRekapFromManifest_(ss, newManifest, 'Index v2 (' + monthKeys.length + ' bulan)');
   return meta;
 }
 
+// ---------------------------------------------------------------------------
+// API Read Endpoints (Zero-Spreadsheet-on-Read!)
+// ---------------------------------------------------------------------------
+
 function tdiHandleMeta_() {
-  var meta = tdiReadCachedMeta_();
-  if (meta) return meta;
+  var manifest = tdiReadManifest_();
+  if (manifest) return tdiBuildMetaFromManifest_(manifest);
   return rebuildImeiFastIndex();
 }
 
-function tdiHandleFetchBundle_(req, username) {
-  var props = PropertiesService.getScriptProperties();
-  var fileId = props.getProperty('IMEI_BUNDLE_FILE_ID');
-  var bundle = tdiReadDriveGzipById_(fileId);
-  if (!bundle) {
-    rebuildImeiFastIndex();
-    bundle = tdiReadDriveGzipById_(props.getProperty('IMEI_BUNDLE_FILE_ID'));
-  }
-  if (!bundle) {
-    return { ok: false, code: 'EMPTY', error: 'Belum ada data IMEI di database.' };
-  }
-
-  // Dukungan pengambilan per-bagian agar respons JSON tidak terlalu besar pada dataset multi-bulan
+function tdiHandleFetchMonth_(req) {
+  var ym = String(req.ym || '').trim();
   var part = String(req.part || 'all').toLowerCase();
   var offset = Math.max(0, Number(req.offset) || 0);
   var limit = Math.max(1000, Math.min(20000, Number(req.limit) || 15000));
 
+  var manifest = tdiReadManifest_();
+  if (!manifest) {
+    rebuildImeiFastIndex();
+    manifest = tdiReadManifest_();
+  }
+  var info = manifest && manifest.months ? manifest.months[ym] : null;
+  if (!info || !info.fileId) {
+    return { ok: false, code: 'MONTH_NOT_FOUND', error: 'Data bulan ' + ym + ' tidak ditemukan.' };
+  }
+
+  var shard = tdiReadDriveGzipById_(info.fileId);
+  if (!shard) {
+    return { ok: false, code: 'SHARD_READ_ERROR', error: 'Gagal membaca shard bulan ' + ym + '.' };
+  }
+
   if (part === 'rekam') {
-    var rSlice = bundle.rekamRows.slice(offset, offset + limit);
+    var rAll = shard.rekamRows || [];
+    var rSlice = rAll.slice(offset, offset + limit);
     return {
       ok: true,
-      meta: bundle.meta,
+      ym: ym,
+      ver: String(info.ver || '1'),
       part: 'rekam',
       offset: offset,
-      total: bundle.rekamRows.length,
-      hasMore: offset + rSlice.length < bundle.rekamRows.length,
+      total: rAll.length,
+      hasMore: offset + rSlice.length < rAll.length,
       rows: rSlice
     };
   }
+
   if (part === 'penetapan') {
-    var pSlice = bundle.penetapanRows.slice(offset, offset + limit);
+    var pAll = shard.penetapanRows || [];
+    var pSlice = pAll.slice(offset, offset + limit);
     return {
       ok: true,
-      meta: bundle.meta,
+      ym: ym,
+      ver: String(info.ver || '1'),
       part: 'penetapan',
       offset: offset,
-      total: bundle.penetapanRows.length,
-      hasMore: offset + pSlice.length < bundle.penetapanRows.length,
+      total: pAll.length,
+      hasMore: offset + pSlice.length < pAll.length,
       rows: pSlice
     };
   }
 
   return {
     ok: true,
-    meta: bundle.meta,
-    rekamRows: bundle.rekamRows,
-    penetapanRows: bundle.penetapanRows
+    ym: ym,
+    ver: String(info.ver || '1'),
+    rekamRows: shard.rekamRows || [],
+    penetapanRows: shard.penetapanRows || []
+  };
+}
+
+/**
+ * Legacy compatibility fallback for v1 clients calling fetch_bundle.
+ */
+function tdiHandleFetchBundleCompat_(req) {
+  var manifest = tdiReadManifest_();
+  if (!manifest) {
+    rebuildImeiFastIndex();
+    manifest = tdiReadManifest_();
+  }
+  var meta = tdiBuildMetaFromManifest_(manifest);
+  var part = String(req.part || 'rekam').toLowerCase();
+  var offset = Math.max(0, Number(req.offset) || 0);
+  var limit = Math.max(1000, Math.min(20000, Number(req.limit) || 15000));
+
+  var keys = Object.keys(manifest.months || {}).sort().reverse();
+  var total = part === 'penetapan' ? meta.penetapanCount : meta.rekamCount;
+  var rows = [];
+  var cursor = 0;
+
+  for (var i = 0; i < keys.length && rows.length < limit; i++) {
+    var info = manifest.months[keys[i]];
+    var mCount = part === 'penetapan' ? Number(info.penCount || 0) : Number(info.rekamCount || 0);
+    if (cursor + mCount <= offset) {
+      cursor += mCount;
+      continue;
+    }
+    var shard = tdiReadDriveGzipById_(info.fileId);
+    var src = shard ? (part === 'penetapan' ? (shard.penetapanRows || []) : (shard.rekamRows || [])) : [];
+    var localStart = Math.max(0, offset - cursor);
+    var take = Math.min(src.length - localStart, limit - rows.length);
+    for (var k = 0; k < take; k++) rows.push(src[localStart + k]);
+    cursor += mCount;
+  }
+
+  return {
+    ok: true,
+    meta: meta,
+    part: part,
+    offset: offset,
+    total: total,
+    hasMore: offset + rows.length < total,
+    rows: rows
   };
 }
 
 // ---------------------------------------------------------------------------
-// Chunked Excel Upload & Dedup Merge directly into Google Sheets
+// Chunked Excel Upload & Fast O(1-month) Merge
 // ---------------------------------------------------------------------------
 
 function tdiHandleUploadStart_(req, username) {
@@ -661,124 +990,153 @@ function tdiHandleUploadCommit_(req, username) {
 
   var tmpIds = sess.rekamChunkIds.concat(sess.penChunkIds);
   try {
-    var incomingRekam = [];
+    // 1. Group uploaded chunks by YYYY-MM month
+    var inRekamByMonth = Object.create(null);
+    var inPenByMonth = Object.create(null);
+    var touchedMonths = Object.create(null);
+
     for (var i = 0; i < sess.rekamChunkIds.length; i++) {
       var rc = tdiReadDriveGzipById_(sess.rekamChunkIds[i]) || [];
-      for (var ri = 0; ri < rc.length; ri++) incomingRekam.push(tdiNormalizeRekamArr_(rc[ri]));
+      for (var ri = 0; ri < rc.length; ri++) {
+        var rRow = tdiNormalizeRekamArr_(rc[ri]);
+        if (!rRow[5] && !rRow[1] && !rRow[3] && !rRow[10]) continue;
+        var rYm = tdiMonthKey_(tdiIsoDate_(rRow[2]) || tdiIsoDate_(rRow[4]));
+        if (!inRekamByMonth[rYm]) inRekamByMonth[rYm] = [];
+        inRekamByMonth[rYm].push(rRow);
+        touchedMonths[rYm] = true;
+      }
     }
-    var incomingPen = [];
+
     for (var j = 0; j < sess.penChunkIds.length; j++) {
       var pc = tdiReadDriveGzipById_(sess.penChunkIds[j]) || [];
-      for (var pi = 0; pi < pc.length; pi++) incomingPen.push(tdiNormalizePenArr_(pc[pi]));
+      for (var pi = 0; pi < pc.length; pi++) {
+        var pRow = tdiNormalizePenArr_(pc[pi]);
+        if (!pRow[1] && !pRow[2] && !pRow[14]) continue;
+        var pYm = tdiMonthKey_(tdiIsoDate_(pRow[9]) || tdiIsoDate_(pRow[11]) || tdiIsoDate_(pRow[10]));
+        if (!inPenByMonth[pYm]) inPenByMonth[pYm] = [];
+        inPenByMonth[pYm].push(pRow);
+        touchedMonths[pYm] = true;
+      }
     }
 
+    // 2. Load or initialize Monthly Manifest
+    var manifest = tdiReadManifest_();
+    if (sess.mode === 'replace') {
+      if (manifest && manifest.months) {
+        Object.keys(manifest.months).forEach(function (k) {
+          if (manifest.months[k].fileId) {
+            try { DriveApp.getFileById(manifest.months[k].fileId).setTrashed(true); } catch (_) {}
+          }
+        });
+      }
+      manifest = { version: 2, dataVersion: '0', updatedAt: tdiNowWib_(), months: {} };
+    } else if (!manifest) {
+      // First time upgrading from v1 -> build v2 manifest from existing sheet first
+      rebuildImeiFastIndex();
+      manifest = tdiReadManifest_() || { version: 2, dataVersion: '0', updatedAt: tdiNowWib_(), months: {} };
+    }
+
+    var props = PropertiesService.getScriptProperties();
+    var nextVer = String((Number(props.getProperty('IMEI_DATA_VER') || manifest.dataVersion || '0') || 0) + 1);
+    manifest.dataVersion = nextVer;
+    manifest.updatedAt = tdiNowWib_();
+
+    // 3. Merge ONLY touched month shard(s) — O(1 month)!
+    var totalRekamAdded = 0, totalRekamUpdated = 0;
+    var totalPenAdded = 0, totalPenUpdated = 0;
+    var allAddedRekamRows = [];
+    var allAddedPenRows = [];
+    var allFinalRekamReplace = [];
+    var allFinalPenReplace = [];
+
+    var ymKeys = Object.keys(touchedMonths).sort();
+    for (var m = 0; m < ymKeys.length; m++) {
+      var ym = ymKeys[m];
+      var prevInfo = manifest.months[ym] || null;
+      var exShard = (prevInfo && prevInfo.fileId) ? tdiReadDriveGzipById_(prevInfo.fileId) : null;
+      var exRekam = exShard ? (exShard.rekamRows || []) : [];
+      var exPen = exShard ? (exShard.penetapanRows || []) : [];
+
+      var merged = tdiMergeMonthData_(exRekam, inRekamByMonth[ym] || [], exPen, inPenByMonth[ym] || []);
+      var mStats = tdiComputeMonthRekap_(merged.finalRekam, merged.finalPen);
+
+      var newShardId = tdiWriteDriveGzip_(
+        TDI_CONFIG.SHARD_PREFIX + ym + '.json.gz',
+        { version: 2, ym: ym, rekamRows: merged.finalRekam, penetapanRows: merged.finalPen },
+        prevInfo ? prevInfo.fileId : null
+      );
+
+      manifest.months[ym] = {
+        fileId: newShardId,
+        ver: nextVer,
+        rekamCount: merged.finalRekam.length,
+        penCount: merged.finalPen.length,
+        minDate: mStats.minDate,
+        maxDate: mStats.maxDate,
+        rekap: mStats.rekap
+      };
+
+      totalRekamAdded += merged.rekamAddedRows.length;
+      totalRekamUpdated += merged.rekamUpdated;
+      totalPenAdded += merged.penAddedRows.length;
+      totalPenUpdated += merged.penUpdated;
+
+      if (sess.mode === 'replace') {
+        allFinalRekamReplace = allFinalRekamReplace.concat(merged.finalRekam);
+        allFinalPenReplace = allFinalPenReplace.concat(merged.finalPen);
+      } else {
+        allAddedRekamRows = allAddedRekamRows.concat(merged.rekamAddedRows);
+        allAddedPenRows = allAddedPenRows.concat(merged.penAddedRows);
+      }
+    }
+
+    // 4. Persist lightweight manifest FIRST (guaranteed durable in Drive Shards!)
+    var meta = tdiSaveManifest_(manifest);
+
+    // 5. Incremental Append to Google Sheet (fast O(Δ) — never rewrites old months!)
     var ss = tdiGetSpreadsheet_();
-    var existingRekam = [];
-    var existingPen = [];
-
-    if (sess.mode === 'merge') {
-      var rSh = ss.getSheetByName(TDI_CONFIG.REKAM_SHEET);
-      if (rSh && rSh.getLastRow() >= 2) {
-        existingRekam = rSh.getRange(2, 1, rSh.getLastRow() - 1, 13).getDisplayValues().map(tdiNormalizeRekamArr_);
-      }
-      var pSh = ss.getSheetByName(TDI_CONFIG.PENETAPAN_SHEET);
-      if (pSh && pSh.getLastRow() >= 2) {
-        existingPen = pSh.getRange(2, 1, pSh.getLastRow() - 1, 29).getValues().map(tdiNormalizePenArr_);
-      }
-    }
-
-    // Merge Rekam (dedup by qrCode; upgrade pending -> filled statusPenelitian)
-    var rekamMap = Object.create(null);
-    var rekamOrder = [];
-    for (var er = 0; er < existingRekam.length; er++) {
-      var rk = tdiRekamKey_(existingRekam[er]);
-      if (!rekamMap[rk]) rekamOrder.push(rk);
-      rekamMap[rk] = existingRekam[er];
-    }
-    var rekamAdded = 0, rekamUpdated = 0;
-    for (var ir = 0; ir < incomingRekam.length; ir++) {
-      var ink = tdiRekamKey_(incomingRekam[ir]);
-      if (rekamMap[ink]) {
-        var prevR = rekamMap[ink];
-        if (!prevR[12] && incomingRekam[ir][12]) {
-          rekamMap[ink] = incomingRekam[ir];
-          rekamUpdated++;
-        } else if (incomingRekam[ir][12] || !prevR[12]) {
-          rekamMap[ink] = incomingRekam[ir];
-          rekamUpdated++;
-        }
+    var sheetSynced = true;
+    var sheetNote = 'Sinkron';
+    try {
+      if (sess.mode === 'replace') {
+        var rOk = tdiReplaceSheetRows_(ss, TDI_CONFIG.REKAM_SHEET, TDI_REKAM_HEADERS, allFinalRekamReplace, [1, 2, 3, 4, 7]);
+        var pOk = tdiReplaceSheetRows_(ss, TDI_CONFIG.PENETAPAN_SHEET, TDI_PENETAPAN_HEADERS, allFinalPenReplace, [1, 2, 3, 7, 10, 14]);
+        sheetSynced = rOk && pOk;
       } else {
-        rekamOrder.push(ink);
-        rekamMap[ink] = incomingRekam[ir];
-        rekamAdded++;
+        var raOk = tdiAppendSheetRows_(ss, TDI_CONFIG.REKAM_SHEET, TDI_REKAM_HEADERS, allAddedRekamRows, [1, 2, 3, 4, 7]);
+        var paOk = tdiAppendSheetRows_(ss, TDI_CONFIG.PENETAPAN_SHEET, TDI_PENETAPAN_HEADERS, allAddedPenRows, [1, 2, 3, 7, 10, 14]);
+        sheetSynced = raOk && paOk;
       }
-    }
-    var finalRekam = [];
-    for (var fr = 0; fr < rekamOrder.length; fr++) finalRekam.push(rekamMap[rekamOrder[fr]]);
-    finalRekam.sort(function (a, b) {
-      var da = tdiIsoDate_(a[2]), db = tdiIsoDate_(b[2]);
-      if (db !== da) return db > da ? 1 : -1;
-      return String(b[4] || '').localeCompare(String(a[4] || ''));
-    });
-
-    // Merge Penetapan (preserve twin identical devices per QR via #occ)
-    var penMap = Object.create(null);
-    var penOrder = [];
-    var exPenKeyed = tdiAssignPenKeys_(existingPen);
-    for (var ep = 0; ep < exPenKeyed.length; ep++) {
-      if (!penMap[exPenKeyed[ep].key]) penOrder.push(exPenKeyed[ep].key);
-      penMap[exPenKeyed[ep].key] = exPenKeyed[ep].row;
-    }
-    var penAdded = 0, penUpdated = 0;
-    var inPenKeyed = tdiAssignPenKeys_(incomingPen);
-    for (var ip = 0; ip < inPenKeyed.length; ip++) {
-      var pk = inPenKeyed[ip].key;
-      if (penMap[pk]) {
-        penMap[pk] = inPenKeyed[ip].row;
-        penUpdated++;
-      } else {
-        penOrder.push(pk);
-        penMap[pk] = inPenKeyed[ip].row;
-        penAdded++;
+      if (!sheetSynced) {
+        sheetNote = 'Arsip penuh di Drive Shards (batas 10 juta sel Sheets)';
       }
+      tdiUpdateRekapFromManifest_(ss, manifest, sheetNote);
+      tdiAppendAudit_(
+        ss,
+        username,
+        'UPLOAD_' + sess.mode.toUpperCase(),
+        'months=' + ymKeys.join(',') + ' | files=' + sess.files.join(',') + ' | +rekam=' + totalRekamAdded + ' +pen=' + totalPenAdded + (sheetSynced ? '' : ' [DRIVE_ARCHIVE]'),
+        meta.rekamCount + meta.penetapanCount
+      );
+    } catch (sheetErr) {
+      sheetSynced = false;
+      sheetNote = 'Tersimpan di Drive Shards (Sheet warning: ' + String(sheetErr) + ')';
+      try { tdiUpdateRekapFromManifest_(ss, manifest, 'Drive Shards Aktif'); } catch (_) {}
     }
-    var finalPen = [];
-    for (var fp = 0; fp < penOrder.length; fp++) finalPen.push(penMap[penOrder[fp]]);
-    finalPen.sort(function (a, b) {
-      var da = tdiIsoDate_(a[9]) || tdiIsoDate_(a[11]);
-      var db = tdiIsoDate_(b[9]) || tdiIsoDate_(b[11]);
-      if (db !== da) return db > da ? 1 : -1;
-      return String(b[12] || '').localeCompare(String(a[12] || ''));
-    });
-
-    // Tulis ulang sheet yang berubah (jaga format teks '@' agar leading zero aman)
-    if (incomingRekam.length > 0 || sess.mode === 'replace') {
-      tdiWriteSheetRows_(ss, TDI_CONFIG.REKAM_SHEET, TDI_REKAM_HEADERS, finalRekam, [1, 2, 3, 4, 5, 6, 7, 10]);
-    }
-    if (incomingPen.length > 0 || sess.mode === 'replace') {
-      tdiWriteSheetRows_(ss, TDI_CONFIG.PENETAPAN_SHEET, TDI_PENETAPAN_HEADERS, finalPen, [1, 2, 3, 6, 7, 9, 10, 11, 12, 13, 14]);
-    }
-    tdiUpdateRekapSheet_(ss, finalRekam, finalPen);
-    SpreadsheetApp.flush();
-
-    var meta = tdiPersistBundle_(finalRekam, finalPen);
-    tdiAppendAudit_(
-      username,
-      'UPLOAD_' + sess.mode.toUpperCase(),
-      'files=' + sess.files.join(',') + ' | +rekam=' + rekamAdded + ' +pen=' + penAdded,
-      finalRekam.length + finalPen.length
-    );
 
     return {
       ok: true,
       meta: meta,
+      sheetSynced: sheetSynced,
+      sheetNote: sheetNote,
       stats: {
-        rekamAdded: rekamAdded,
-        rekamUpdated: rekamUpdated,
-        rekamTotal: finalRekam.length,
-        penetapanAdded: penAdded,
-        penetapanUpdated: penUpdated,
-        penetapanTotal: finalPen.length
+        monthsTouched: ymKeys,
+        rekamAdded: totalRekamAdded,
+        rekamUpdated: totalRekamUpdated,
+        rekamTotal: meta.rekamCount,
+        penetapanAdded: totalPenAdded,
+        penetapanUpdated: totalPenUpdated,
+        penetapanTotal: meta.penetapanCount
       }
     };
   } finally {

@@ -18,7 +18,7 @@ import {
   callImeiApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261228d';
+} from '../auth.js?v=20261228f';
 import {
   IMEI_REKAM_HEADERS,
   IMEI_PENETAPAN_HEADERS,
@@ -33,10 +33,10 @@ import {
   saveImeiDatasetToDb,
   loadImeiDatasetFromDb,
   clearImeiDatasetFromDb,
-} from '../imeiParser.js?v=20261228d';
+} from '../imeiParser.js?v=20261228f';
 
 const PAGE_SIZE = 20;
-const UPLOAD_CHUNK_ROWS = 5000;
+const UPLOAD_CHUNK_ROWS = 2500;
 const FETCH_CHUNK_ROWS = 15000;
 const ADMIN_UPDATE_SALT = 'td_imei_upd_v1';
 const ADMIN_UPDATE_HASH = '562067ca453d9e4d4655df2171e20128c5bd317fc057328d1024d1b926115fd0';
@@ -1079,6 +1079,28 @@ const uploadToImeiCloud = async (incomingRekam, incomingPenetapan, mode, fileNam
   return commitRes;
 };
 
+const rowMonthKey = (row) => (row && row.dateStr && row.dateStr.length >= 7) ? row.dateStr.slice(0, 7) : 'unknown';
+
+const fetchMonthRowsFromCloud = async (ym, part, subEl, labelPrefix) => {
+  let all = [];
+  let offset = 0;
+  let hasMore = true;
+  while (hasMore) {
+    if (!isInternalUnlocked()) return null;
+    const res = await callImeiApi('fetch_month', { ym, part, offset, limit: FETCH_CHUNK_ROWS });
+    if (Array.isArray(res.rows) && res.rows.length) {
+      all = all.concat(res.rows);
+    }
+    hasMore = Boolean(res.hasMore);
+    offset += (res.rows ? res.rows.length : 0);
+    if (subEl) {
+      subEl.textContent = `${labelPrefix} (${ym} · ${part === 'rekam' ? 'Rekam' : 'REGIM'}): ${fmtNum(all.length)} / ${fmtNum(res.total || all.length)} baris…`;
+    }
+    if (!res.rows || !res.rows.length) break;
+  }
+  return all;
+};
+
 const syncFromImeiCloud = async (force = false, opts = {}) => {
   if (!isInternalUnlocked()) return false;
   const silent = Boolean(opts.silent);
@@ -1113,6 +1135,7 @@ const syncFromImeiCloud = async (force = false, opts = {}) => {
     const hasLocal = imeiState.rekam.length > 0 || imeiState.penetapan.length > 0;
     const localVer = String(imeiState.meta?.dataVersion || '');
     const serverVer = String(meta?.dataVersion || '');
+    const serverMonths = Array.isArray(meta?.months) ? meta.months : [];
 
     if (!force && hasLocal && localVer && serverVer && localVer === serverVer) {
       updateHeaderSummary();
@@ -1122,64 +1145,107 @@ const syncFromImeiCloud = async (force = false, opts = {}) => {
       return true;
     }
 
-    setLoadingUi(true, 'Menyinkronkan TermiDash IMEI Live Database…', 'Mengunduh Index Cepat terkompresi dari server privat…');
+    setLoadingUi(true, 'Menyinkronkan TermiDash IMEI Live Database…', 'Memeriksa daftar bulan terbaru dari server privat…');
     await waitNextPaint();
     const subEl = document.getElementById('imei-loading-sub');
 
-    // Fetch DATA REKAM IMEI in chunks
-    let allRekamArr = [];
-    let offset = 0;
-    let hasMore = true;
-    let latestMeta = meta;
-    while (hasMore) {
+    // v2 Monthly-Sharded Incremental Sync (only downloads missing/updated months!)
+    if (serverMonths.length > 0) {
+      const localMonthVers = (!force && hasLocal && imeiState.meta?.monthVersions)
+        ? { ...imeiState.meta.monthVersions }
+        : {};
+      const serverMonthSet = new Set(serverMonths.map(m => m.ym));
+      const monthsToFetch = serverMonths.filter(m =>
+        force || !hasLocal || !localMonthVers[m.ym] || String(localMonthVers[m.ym]) !== String(m.ver)
+      );
+
+      let nextRekam = (force || !hasLocal)
+        ? []
+        : imeiState.rekam.filter(r => {
+          const ym = rowMonthKey(r);
+          return serverMonthSet.has(ym) && !monthsToFetch.some(m => m.ym === ym);
+        });
+      let nextPen = (force || !hasLocal)
+        ? []
+        : imeiState.penetapan.filter(p => {
+          const ym = rowMonthKey(p);
+          return serverMonthSet.has(ym) && !monthsToFetch.some(m => m.ym === ym);
+        });
+
+      const updatedMonthVers = {};
+      for (const m of serverMonths) {
+        if (localMonthVers[m.ym]) updatedMonthVers[m.ym] = String(localMonthVers[m.ym]);
+      }
+
+      for (let idx = 0; idx < monthsToFetch.length; idx++) {
+        const m = monthsToFetch[idx];
+        const prefix = `Bulan ${idx + 1}/${monthsToFetch.length}`;
+        const rArr = await fetchMonthRowsFromCloud(m.ym, 'rekam', subEl, prefix);
+        if (rArr === null) return false;
+        const pArr = await fetchMonthRowsFromCloud(m.ym, 'penetapan', subEl, prefix);
+        if (pArr === null) return false;
+
+        if (rArr.length) nextRekam = nextRekam.concat(normalizeRekamRows(sheetArraysToObjects(IMEI_REKAM_HEADERS, rArr)));
+        if (pArr.length) nextPen = nextPen.concat(normalizePenetapanRows(sheetArraysToObjects(IMEI_PENETAPAN_HEADERS, pArr)));
+        updatedMonthVers[m.ym] = String(m.ver);
+      }
+
       if (!isInternalUnlocked()) return false;
-      const res = await callImeiApi('fetch_bundle', { part: 'rekam', offset, limit: FETCH_CHUNK_ROWS });
-      if (res.meta) latestMeta = res.meta;
-      if (Array.isArray(res.rows) && res.rows.length) {
-        allRekamArr = allRekamArr.concat(res.rows);
-      }
-      hasMore = Boolean(res.hasMore);
-      offset += (res.rows ? res.rows.length : 0);
-      if (subEl) {
-        subEl.textContent = `1/2 — Mengunduh DATA REKAM IMEI: ${fmtNum(allRekamArr.length)} / ${fmtNum(res.total || allRekamArr.length)} baris…`;
-      }
-      if (!res.rows || !res.rows.length) break;
-    }
+      if (subEl) subEl.textContent = 'Menyusun analitik & menyimpan cache IndexedDB di browser…';
+      await waitNextPaint();
 
-    // Fetch DATA PENETAPAN REGIM in chunks
-    let allPenArr = [];
-    offset = 0;
-    hasMore = true;
-    while (hasMore) {
+      imeiState.rekam = nextRekam;
+      imeiState.penetapan = nextPen;
+      imeiState.meta = {
+        source: 'IMEI Live Database',
+        dataVersion: serverVer || '1',
+        monthVersions: updatedMonthVers,
+        updatedAt: meta?.updatedAt || new Date().toISOString(),
+      };
+    } else {
+      // Legacy v1 monolithic fallback
+      let allRekamArr = [];
+      let offset = 0;
+      let hasMore = true;
+      let latestMeta = meta;
+      while (hasMore) {
+        if (!isInternalUnlocked()) return false;
+        const res = await callImeiApi('fetch_bundle', { part: 'rekam', offset, limit: FETCH_CHUNK_ROWS });
+        if (res.meta) latestMeta = res.meta;
+        if (Array.isArray(res.rows) && res.rows.length) allRekamArr = allRekamArr.concat(res.rows);
+        hasMore = Boolean(res.hasMore);
+        offset += (res.rows ? res.rows.length : 0);
+        if (subEl) subEl.textContent = `1/2 — Mengunduh DATA REKAM IMEI: ${fmtNum(allRekamArr.length)} / ${fmtNum(res.total || allRekamArr.length)} baris…`;
+        if (!res.rows || !res.rows.length) break;
+      }
+
+      let allPenArr = [];
+      offset = 0;
+      hasMore = true;
+      while (hasMore) {
+        if (!isInternalUnlocked()) return false;
+        const res = await callImeiApi('fetch_bundle', { part: 'penetapan', offset, limit: FETCH_CHUNK_ROWS });
+        if (res.meta) latestMeta = res.meta;
+        if (Array.isArray(res.rows) && res.rows.length) allPenArr = allPenArr.concat(res.rows);
+        hasMore = Boolean(res.hasMore);
+        offset += (res.rows ? res.rows.length : 0);
+        if (subEl) subEl.textContent = `2/2 — Mengunduh DATA PENETAPAN REGIM: ${fmtNum(allPenArr.length)} / ${fmtNum(res.total || allPenArr.length)} baris…`;
+        if (!res.rows || !res.rows.length) break;
+      }
+
       if (!isInternalUnlocked()) return false;
-      const res = await callImeiApi('fetch_bundle', { part: 'penetapan', offset, limit: FETCH_CHUNK_ROWS });
-      if (res.meta) latestMeta = res.meta;
-      if (Array.isArray(res.rows) && res.rows.length) {
-        allPenArr = allPenArr.concat(res.rows);
-      }
-      hasMore = Boolean(res.hasMore);
-      offset += (res.rows ? res.rows.length : 0);
-      if (subEl) {
-        subEl.textContent = `2/2 — Mengunduh DATA PENETAPAN REGIM: ${fmtNum(allPenArr.length)} / ${fmtNum(res.total || allPenArr.length)} baris…`;
-      }
-      if (!res.rows || !res.rows.length) break;
+      if (subEl) subEl.textContent = 'Menyusun analitik & menyimpan cache IndexedDB di browser…';
+      await waitNextPaint();
+
+      imeiState.rekam = normalizeRekamRows(sheetArraysToObjects(IMEI_REKAM_HEADERS, allRekamArr));
+      imeiState.penetapan = normalizePenetapanRows(sheetArraysToObjects(IMEI_PENETAPAN_HEADERS, allPenArr));
+      imeiState.meta = {
+        source: 'IMEI Live Database',
+        dataVersion: latestMeta?.dataVersion || serverVer || '1',
+        updatedAt: latestMeta?.updatedAt || new Date().toISOString(),
+      };
+      if (latestMeta) setCachedImeiMeta(latestMeta);
     }
-
-    if (!isInternalUnlocked()) return false;
-    if (subEl) subEl.textContent = 'Menyusun analitik & menyimpan cache IndexedDB di browser…';
-    await waitNextPaint();
-
-    const parsedRekam = normalizeRekamRows(sheetArraysToObjects(IMEI_REKAM_HEADERS, allRekamArr));
-    const parsedPen = normalizePenetapanRows(sheetArraysToObjects(IMEI_PENETAPAN_HEADERS, allPenArr));
-
-    imeiState.rekam = parsedRekam;
-    imeiState.penetapan = parsedPen;
-    imeiState.meta = {
-      source: 'IMEI Live Database',
-      dataVersion: latestMeta?.dataVersion || serverVer || '1',
-      updatedAt: latestMeta?.updatedAt || new Date().toISOString(),
-    };
-    if (latestMeta) setCachedImeiMeta(latestMeta);
 
     try {
       await saveImeiDatasetToDb({
@@ -1272,11 +1338,13 @@ const handleUploadedFiles = async (fileList) => {
       mode
     );
 
+    const prevMonthVersions = mode === 'replace' ? {} : { ...(imeiState.meta?.monthVersions || {}) };
     imeiState.rekam = merged.rekam;
     imeiState.penetapan = merged.penetapan;
     imeiState.meta = {
       source: 'Excel Lokal',
       dataVersion: imeiState.meta?.dataVersion || '',
+      monthVersions: prevMonthVersions,
       updatedAt: new Date().toISOString(),
       files: files.map(f => f.name),
     };
@@ -1304,20 +1372,31 @@ const handleUploadedFiles = async (fileList) => {
         );
         const st = commitRes.stats || {};
         const cm = commitRes.meta || {};
+        const nextMonthVersions = { ...prevMonthVersions };
+        if (Array.isArray(cm.months)) {
+          const touched = new Set(st.monthsTouched || []);
+          for (const m of cm.months) {
+            if (touched.has(m.ym) || mode === 'replace') {
+              nextMonthVersions[m.ym] = String(m.ver);
+            }
+          }
+        }
+
         imeiState.meta = {
           source: 'IMEI Live Database',
           dataVersion: cm.dataVersion || '',
+          monthVersions: nextMonthVersions,
           updatedAt: cm.updatedAt || new Date().toISOString(),
           files: files.map(f => f.name),
         };
 
-        // If the Google Sheet already held additional periods not yet in local IndexedDB, pull full merged bundle
-        const cloudHasMoreRows =
-          (Number(cm.rekamCount || 0) > imeiState.rekam.length) ||
-          (Number(cm.penetapanCount || 0) > imeiState.penetapan.length);
+        // Only pull missing months if cloud has additional periods not yet cached locally
+        const missingCloudMonth = Array.isArray(cm.months)
+          ? cm.months.some(m => !nextMonthVersions[m.ym] || String(nextMonthVersions[m.ym]) !== String(m.ver))
+          : ((Number(cm.rekamCount || 0) > imeiState.rekam.length) || (Number(cm.penetapanCount || 0) > imeiState.penetapan.length));
 
-        if (cloudHasMoreRows) {
-          await syncFromImeiCloud(true, { silentFeedback: true });
+        if (missingCloudMonth) {
+          await syncFromImeiCloud(false, { silentFeedback: true });
         } else {
           try {
             await saveImeiDatasetToDb({
@@ -1328,13 +1407,16 @@ const handleUploadedFiles = async (fileList) => {
           } catch (_) {}
         }
 
+        const capNote = commitRes.sheetSynced === false && commitRes.sheetNote
+          ? ` · Catatan: ${commitRes.sheetNote}`
+          : '';
         cloudMsg =
           `Tersimpan permanen ke TermiDash IMEI Live Database (v${cm.dataVersion || '1'}): ` +
           `+${fmtNum(st.rekamAdded || 0)} rekam baru` +
           (st.rekamUpdated ? ` (${fmtNum(st.rekamUpdated)} diperbarui)` : '') +
           `, +${fmtNum(st.penetapanAdded || 0)} penetapan baru` +
           (st.penetapanUpdated ? ` (${fmtNum(st.penetapanUpdated)} diperbarui)` : '') +
-          ` · Total sheet: ${fmtNum(st.rekamTotal ?? imeiState.rekam.length)} Rekam & ${fmtNum(st.penetapanTotal ?? imeiState.penetapan.length)} Penetapan.`;
+          ` · Total database: ${fmtNum(st.rekamTotal ?? imeiState.rekam.length)} Rekam & ${fmtNum(st.penetapanTotal ?? imeiState.penetapan.length)} Penetapan.${capNote}`;
       } catch (cloudErr) {
         console.error('Upload ke Google Sheet IMEI gagal:', cloudErr);
         cloudErrMsg = `Data tersimpan lokal di browser, tetapi gagal sinkron ke Google Sheet Live: ${cloudErr?.message || cloudErr}`;

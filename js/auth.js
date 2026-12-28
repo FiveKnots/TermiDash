@@ -101,48 +101,66 @@ export const onInternalAuthChange = (cb) => {
   listeners.add(cb);
 };
 
-const postAppsScriptJson = async (url, body, serviceLabel) => {
-  let resp;
-  try {
-    resp = await fetch(url.trim(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(body),
-      redirect: 'follow',
-    });
-  } catch (_) {
-    const err = new Error(`Gagal terhubung ke server ${serviceLabel}. Periksa koneksi internet atau deployment Apps Script.`);
-    err.code = 'NETWORK_ERROR';
-    throw err;
-  }
+const sleepMs = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-  if (!resp.ok) {
-    const err = new Error(`Server ${serviceLabel} merespons HTTP ${resp.status}. Pastikan Web App di-deploy dengan "Who has access: Anyone".`);
-    err.code = 'HTTP_ERROR';
-    throw err;
-  }
+const postAppsScriptJson = async (url, body, serviceLabel, maxAttempts = 1) => {
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  let lastErr = null;
 
-  let data;
-  try {
-    data = await resp.json();
-  } catch (_) {
-    const err = new Error(`Respons server ${serviceLabel} tidak valid. Pastikan URL Web App berakhiran /exec dan deployment sudah aktif.`);
-    err.code = 'INVALID_JSON';
-    throw err;
-  }
-
-  if (!data || data.ok !== true) {
-    const msg = (data && data.error) ? data.error : `Permintaan ${serviceLabel} ditolak oleh server.`;
-    const code = (data && data.code) ? data.code : 'API_ERROR';
-    if (code === 'UNAUTHORIZED') {
-      clearInternalSession(msg);
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let resp;
+    try {
+      resp = await fetch(url.trim(), {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(body),
+        redirect: 'follow',
+      });
+    } catch (_) {
+      const act = body?.action ? ` (${body.action})` : '';
+      lastErr = new Error(`Gagal terhubung ke server ${serviceLabel}${act}. Periksa koneksi internet, batas waktu eksekusi, atau versi deployment Apps Script.`);
+      lastErr.code = 'NETWORK_ERROR';
+      if (attempt < attempts) {
+        await sleepMs(900 * attempt);
+        continue;
+      }
+      throw lastErr;
     }
-    const err = new Error(msg);
-    err.code = code;
-    throw err;
+
+    if (!resp.ok) {
+      lastErr = new Error(`Server ${serviceLabel} merespons HTTP ${resp.status}. Pastikan Web App di-deploy dengan "Who has access: Anyone".`);
+      lastErr.code = 'HTTP_ERROR';
+      if (resp.status >= 500 && attempt < attempts) {
+        await sleepMs(1000 * attempt);
+        continue;
+      }
+      throw lastErr;
+    }
+
+    let data;
+    try {
+      data = await resp.json();
+    } catch (_) {
+      const err = new Error(`Respons server ${serviceLabel} tidak valid. Pastikan URL Web App berakhiran /exec dan deployment sudah aktif.`);
+      err.code = 'INVALID_JSON';
+      throw err;
+    }
+
+    if (!data || data.ok !== true) {
+      const msg = (data && data.error) ? data.error : `Permintaan ${serviceLabel} ditolak oleh server.`;
+      const code = (data && data.code) ? data.code : 'API_ERROR';
+      if (code === 'UNAUTHORIZED') {
+        clearInternalSession(msg);
+      }
+      const err = new Error(msg);
+      err.code = code;
+      throw err;
+    }
+
+    return data;
   }
 
-  return data;
+  throw lastErr;
 };
 
 /**
@@ -168,7 +186,7 @@ export const callCommodityApi = async (action, params = {}, opts = {}) => {
     body.token = session.token;
   }
 
-  return postAppsScriptJson(COMMODITY_API_URL, body, 'Private API Proxy');
+  return postAppsScriptJson(COMMODITY_API_URL, body, 'Private API Proxy', opts.retries || 2);
 };
 
 /**
@@ -198,7 +216,8 @@ export const callImeiApi = async (action, params = {}, opts = {}) => {
     body.token = session.imeiToken;
   }
 
-  return postAppsScriptJson(IMEI_API_URL, body, 'IMEI Private API');
+  const defaultRetries = action === 'upload_commit' ? 1 : 3;
+  return postAppsScriptJson(IMEI_API_URL, body, 'IMEI Private API', opts.retries || defaultRetries);
 };
 
 export const loginInternalApi = async (username, password) => {
