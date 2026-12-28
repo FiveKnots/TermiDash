@@ -164,6 +164,7 @@ function doPost(e) {
     if (action === 'meta') return tdiJson_(tdiHandleMeta_());
     if (action === 'query_imei') return tdiJson_(tdiHandleQueryImei_(req));
     if (action === 'export_imei') return tdiJson_(tdiHandleExportImei_(req));
+    if (action === 'absen_pdtt') return tdiJson_(tdiHandleAbsenPdtt_(req));
     if (action === 'fetch_month') return tdiJson_(tdiHandleFetchMonth_(req));
     if (action === 'upload_start') return tdiJson_(tdiHandleUploadStart_(req, session.u));
     if (action === 'upload_chunk') return tdiJson_(tdiHandleUploadChunk_(req));
@@ -1981,4 +1982,393 @@ function tdiHandleUploadCommit_(req, username) {
     }
     lock.releaseLock();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Absen PDTT — Server-Side Shift Mapping from Live IMEI (DATA REKAM IMEI)
+// Exact roster logic:
+//   PG 07:30-16:15 | SR 15:30-00:15 | DH 23:30-08:15 (Indeks: DH=0, PG=1, SR=2)
+//   Overlap windows (07:30-08:15, 15:30-16:15, 23:30-00:15) dialokasikan penuh
+//   ke shift non-irisan mayoritas petugas pada transisi terkait (tie -> shift baru).
+//   Boundary +-1 hari dipindai agar DH 23:30-24:00 (H-1) & SR 00:00-00:15 (H+1)
+//   masuk tepat pada tanggal mulai shift.
+// ---------------------------------------------------------------------------
+
+function tdiParseWaktuRekam_(v) {
+  if (!v) return null;
+  if (v instanceof Date || Object.prototype.toString.call(v) === '[object Date]') {
+    var t = v.getTime();
+    if (isNaN(t)) return null;
+    var d = new Date(t + TDI_CONFIG.WIB_OFFSET_MS);
+    var p = function (n) { return n < 10 ? '0' + n : '' + n; };
+    return {
+      key: d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()),
+      sec: d.getUTCHours() * 3600 + d.getUTCMinutes() * 60 + d.getUTCSeconds()
+    };
+  }
+  var s = String(v).trim();
+  // Format 1: DD-MM-YYYY HH:MM[:SS] atau DD/MM/YYYY HH:MM[:SS]
+  var m = s.match(/(\d{1,2})[-/](\d{1,2})[-/](\d{4})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  if (m) {
+    var d1 = m[1].length === 1 ? '0' + m[1] : m[1];
+    var mo1 = m[2].length === 1 ? '0' + m[2] : m[2];
+    return {
+      key: m[3] + '-' + mo1 + '-' + d1,
+      sec: (+m[4]) * 3600 + (+m[5]) * 60 + (+(m[6] || 0))
+    };
+  }
+  // Format 2: YYYY-MM-DD HH:MM[:SS] atau YYYY/MM/DD HH:MM[:SS]
+  m = s.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  if (m) {
+    var mo2 = m[2].length === 1 ? '0' + m[2] : m[2];
+    var d2 = m[3].length === 1 ? '0' + m[3] : m[3];
+    return {
+      key: m[1] + '-' + mo2 + '-' + d2,
+      sec: (+m[4]) * 3600 + (+m[5]) * 60 + (+(m[6] || 0))
+    };
+  }
+  return null;
+}
+
+function tdiClassifyPdttShift_(key, sec) {
+  var t0015 = 15 * 60;
+  var t0730 = 7 * 3600 + 30 * 60;
+  var t0815 = 8 * 3600 + 15 * 60;
+  var t1530 = 15 * 3600 + 30 * 60;
+  var t1615 = 16 * 3600 + 15 * 60;
+  var t2330 = 23 * 3600 + 30 * 60;
+
+  if (sec >= t0015 && sec < t0730) return { base: [0, key] };
+  if (sec >= t0815 && sec < t1530) return { base: [1, key] };
+  if (sec >= t1615 && sec < t2330) return { base: [2, key] };
+
+  if (sec >= t0730 && sec < t0815) {
+    return { overlap: 'DH-PG', a: [0, key], b: [1, key], tie: 1 };
+  }
+  if (sec >= t1530 && sec < t1615) {
+    return { overlap: 'PG-SR', a: [1, key], b: [2, key], tie: 2 };
+  }
+  if (sec >= t2330) {
+    return { overlap: 'SR-DH', a: [2, key], b: [0, tdiShiftIso_(key, 1)], tie: 0 };
+  }
+  return { overlap: 'SR-DH', a: [2, tdiShiftIso_(key, -1)], b: [0, key], tie: 0 };
+}
+
+function tdiResolvePdttRange_(preset, dateFrom, dateTo, minDate, maxDate) {
+  var p = String(preset || 'week').toLowerCase();
+  var from = String(dateFrom || '').trim();
+  var to = String(dateTo || '').trim();
+
+  if (p === 'custom' && (from || to)) {
+    if (!from) from = minDate || to;
+    if (!to) to = maxDate || from;
+    if (from > to) { var tmp = from; from = to; to = tmp; }
+    return { from: from, to: to };
+  }
+
+  if (maxDate) {
+    if (p === 'prev_week') {
+      var parts = maxDate.split('-');
+      var dt = new Date(Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2])));
+      var dow = dt.getUTCDay(); // 0=Min, 1=Sen .. 6=Sab
+      var endSun = dow === 0 ? maxDate : tdiShiftIso_(maxDate, -dow);
+      var startMon = tdiShiftIso_(endSun, -6);
+      if (minDate && endSun < minDate) {
+        startMon = minDate;
+        endSun = tdiShiftIso_(minDate, 6);
+        if (endSun > maxDate) endSun = maxDate;
+      } else if (minDate && startMon < minDate) {
+        startMon = minDate;
+      }
+      return { from: startMon, to: endSun };
+    }
+    if (p === '14d') {
+      var f14 = tdiShiftIso_(maxDate, -13);
+      if (minDate && f14 < minDate) f14 = minDate;
+      return { from: f14, to: maxDate };
+    }
+    if (p === 'month') {
+      var fm = maxDate.slice(0, 7) + '-01';
+      if (minDate && fm < minDate) fm = minDate;
+      return { from: fm, to: maxDate };
+    }
+    // Default 'week': 7 hari terakhir
+    var f7 = tdiShiftIso_(maxDate, -6);
+    if (minDate && f7 < minDate) f7 = minDate;
+    return { from: f7, to: maxDate };
+  }
+
+  return { from: from, to: to };
+}
+
+function tdiCalendarSpanDays_(fromIso, toIso) {
+  if (!fromIso || !toIso || fromIso > toIso) return [];
+  var out = [];
+  var cur = fromIso;
+  var guard = 0;
+  while (cur <= toIso && guard < 40) {
+    out.push(cur);
+    cur = tdiShiftIso_(cur, 1);
+    guard++;
+  }
+  return out;
+}
+
+function tdiHandleAbsenPdtt_(req) {
+  var manifest = tdiReadManifest_();
+  if (!manifest) {
+    rebuildImeiFastIndex();
+    manifest = tdiReadManifest_();
+  }
+  if (!manifest || !manifest.months || Object.keys(manifest.months).length === 0) {
+    return {
+      ok: true,
+      empty: true,
+      meta: { dataVersion: '0', rekamCount: 0, penetapanCount: 0, minDate: '', maxDate: '', months: [] },
+      range: { from: '', to: '' },
+      dates: [],
+      officers: [],
+      dailyTotals: [],
+      summary: { totalOfficers: 0, totalDocs: 0, totalShifts: 0, dhDocs: 0, pgDocs: 0, srDocs: 0, dhShifts: 0, pgShifts: 0, srShifts: 0, skippedRows: 0, dayCount: 0 }
+    };
+  }
+
+  var meta = tdiBuildMetaFromManifest_(manifest);
+  var preset = String(req.preset || 'week').toLowerCase();
+  var range = tdiResolvePdttRange_(preset, req.dateFrom, req.dateTo, meta.minDate, meta.maxDate);
+  var from = range.from;
+  var to = range.to;
+  var scanFrom = from ? tdiShiftIso_(from, -1) : '';
+  var scanTo = to ? tdiShiftIso_(to, 1) : '';
+
+  var allMonthKeys = Object.keys(manifest.months).sort();
+  var matchingMonths = allMonthKeys.filter(function (ym) {
+    var info = manifest.months[ym];
+    if (scanFrom && info.maxDate && info.maxDate < scanFrom) return false;
+    if (scanTo && info.minDate && info.minDate > scanTo) return false;
+    return true;
+  });
+
+  var counts = Object.create(null);
+  var overlaps = Object.create(null);
+  var nameByNip = Object.create(null);
+  var activeDates = Object.create(null);
+  var skippedRows = 0;
+  var missingNameNips = Object.create(null);
+
+  for (var mi = 0; mi < matchingMonths.length; mi++) {
+    var info = manifest.months[matchingMonths[mi]];
+    var shard = tdiReadDriveGzipById_(info.fileId);
+    if (!shard) continue;
+
+    var rList = shard.rekam || [];
+    for (var i = 0; i < rList.length; i++) {
+      var r = rList[i];
+      var nip = tdiCleanStr_(r[6]);
+      var parsed = tdiParseWaktuRekam_(r[4]);
+      if (!nip || !parsed) {
+        var docIso = tdiIsoDate_(r[2]);
+        if ((!from || !docIso || docIso >= from) && (!to || !docIso || docIso <= to)) {
+          skippedRows++;
+        }
+        continue;
+      }
+      if ((scanFrom && parsed.key < scanFrom) || (scanTo && parsed.key > scanTo)) continue;
+
+      var nm = tdiCleanStr_(r[7]);
+      if (nm && nm !== '-') {
+        var upNm = nm.toUpperCase();
+        if (!nameByNip[nip] || upNm.length > nameByNip[nip].length) {
+          nameByNip[nip] = upNm;
+        }
+      } else if (!nameByNip[nip]) {
+        missingNameNips[nip] = true;
+      }
+
+      var cl = tdiClassifyPdttShift_(parsed.key, parsed.sec);
+      if (cl.base) {
+        var sh = cl.base[0];
+        var dk = cl.base[1];
+        if (!counts[nip]) counts[nip] = Object.create(null);
+        if (!counts[nip][dk]) counts[nip][dk] = [0, 0, 0];
+        counts[nip][dk][sh]++;
+        activeDates[dk] = true;
+      } else {
+        var gKey = nip + '|' + cl.overlap + '|' + cl.a[1];
+        var grp = overlaps[gKey];
+        if (!grp) {
+          grp = { nip: nip, a: cl.a, b: cl.b, tie: cl.tie, count: 0 };
+          overlaps[gKey] = grp;
+        }
+        grp.count++;
+      }
+    }
+
+    // Fallback nama petugas dari DATA PENETAPAN REGIM jika ada NIP tanpa nama di rekam
+    var missingKeys = Object.keys(missingNameNips);
+    if (missingKeys.length > 0 && shard.penetapan && shard.penetapan.length > 0) {
+      var pList = shard.penetapan;
+      for (var pi = 0; pi < pList.length; pi++) {
+        var pNip = tdiCleanStr_(pList[pi][6]);
+        if (pNip && missingNameNips[pNip] && !nameByNip[pNip]) {
+          var pNm = tdiCleanStr_(pList[pi][7]);
+          if (pNm && pNm !== '-') {
+            nameByNip[pNip] = pNm.toUpperCase();
+            delete missingNameNips[pNip];
+          }
+        }
+      }
+    }
+  }
+
+  // Resolusi seluruh jam irisan ke shift non-irisan mayoritas per petugas pada transisi terkait
+  // Dua fase (hitung winner dulu dari base non-irisan, baru tambahkan ke counts) agar bebas bias urutan
+  var ovKeys = Object.keys(overlaps);
+  var resolvedOverlaps = [];
+  for (var oi = 0; oi < ovKeys.length; oi++) {
+    var g = overlaps[ovKeys[oi]];
+    var aCount = (counts[g.nip] && counts[g.nip][g.a[1]]) ? (counts[g.nip][g.a[1]][g.a[0]] || 0) : 0;
+    var bCount = (counts[g.nip] && counts[g.nip][g.b[1]]) ? (counts[g.nip][g.b[1]][g.b[0]] || 0) : 0;
+    var winner = aCount > bCount ? g.a : (bCount > aCount ? g.b : (g.tie === g.a[0] ? g.a : g.b));
+    resolvedOverlaps.push({ nip: g.nip, winner: winner, count: g.count });
+  }
+  for (var ro = 0; ro < resolvedOverlaps.length; ro++) {
+    var item = resolvedOverlaps[ro];
+    if (!counts[item.nip]) counts[item.nip] = Object.create(null);
+    if (!counts[item.nip][item.winner[1]]) counts[item.nip][item.winner[1]] = [0, 0, 0];
+    counts[item.nip][item.winner[1]][item.winner[0]] += item.count;
+    activeDates[item.winner[1]] = true;
+  }
+
+  // Susun daftar tanggal dalam rentang [from..to]
+  var dateList = [];
+  if (from && to) {
+    var calSpan = tdiCalendarSpanDays_(from, to);
+    if (calSpan.length > 0 && calSpan.length <= 31) {
+      dateList = calSpan;
+    } else {
+      dateList = Object.keys(activeDates).filter(function (d) {
+        return d >= from && d <= to;
+      }).sort();
+    }
+  } else {
+    dateList = Object.keys(activeDates).filter(function (d) {
+      if (from && d < from) return false;
+      if (to && d > to) return false;
+      return true;
+    }).sort();
+  }
+
+  // Susun rekap per petugas (hanya yang memiliki dokumen dalam rentang tanggal)
+  var officers = [];
+  var dailyMap = Object.create(null);
+  for (var di = 0; di < dateList.length; di++) {
+    dailyMap[dateList[di]] = { date: dateList[di], dh: 0, pg: 0, sr: 0, total: 0, activeOfficers: 0, dhOfficers: 0, pgOfficers: 0, srOfficers: 0 };
+  }
+
+  var sumTotalDocs = 0, sumTotalShifts = 0;
+  var sumDhDocs = 0, sumPgDocs = 0, sumSrDocs = 0;
+  var sumDhShifts = 0, sumPgShifts = 0, sumSrShifts = 0;
+
+  var allNips = Object.keys(counts);
+  for (var ni = 0; ni < allNips.length; ni++) {
+    var nipKey = allNips[ni];
+    var byDate = counts[nipKey];
+    var daysOut = Object.create(null);
+    var totalDocs = 0, shiftCount = 0;
+    var dhDocs = 0, pgDocs = 0, srDocs = 0;
+    var dhShifts = 0, pgShifts = 0, srShifts = 0;
+
+    for (var dj = 0; dj < dateList.length; dj++) {
+      var dk2 = dateList[dj];
+      var triple = byDate[dk2];
+      if (!triple) continue;
+      var v0 = triple[0] || 0;
+      var v1 = triple[1] || 0;
+      var v2 = triple[2] || 0;
+      var daySum = v0 + v1 + v2;
+      if (daySum <= 0) continue;
+
+      daysOut[dk2] = [v0, v1, v2];
+      totalDocs += daySum;
+      dhDocs += v0;
+      pgDocs += v1;
+      srDocs += v2;
+
+      var dStat = dailyMap[dk2];
+      dStat.dh += v0;
+      dStat.pg += v1;
+      dStat.sr += v2;
+      dStat.total += daySum;
+      dStat.activeOfficers++;
+
+      if (v0 > 0) { shiftCount++; dhShifts++; dStat.dhOfficers++; }
+      if (v1 > 0) { shiftCount++; pgShifts++; dStat.pgOfficers++; }
+      if (v2 > 0) { shiftCount++; srShifts++; dStat.srOfficers++; }
+    }
+
+    if (totalDocs <= 0) continue;
+
+    sumTotalDocs += totalDocs;
+    sumTotalShifts += shiftCount;
+    sumDhDocs += dhDocs;
+    sumPgDocs += pgDocs;
+    sumSrDocs += srDocs;
+    sumDhShifts += dhShifts;
+    sumPgShifts += pgShifts;
+    sumSrShifts += srShifts;
+
+    officers.push({
+      no: 0,
+      nip: nipKey,
+      name: nameByNip[nipKey] || '-',
+      days: daysOut,
+      shiftCount: shiftCount,
+      dhShifts: dhShifts,
+      pgShifts: pgShifts,
+      srShifts: srShifts,
+      dhDocs: dhDocs,
+      pgDocs: pgDocs,
+      srDocs: srDocs,
+      totalDocs: totalDocs
+    });
+  }
+
+  // Default urut berdasarkan Nama Petugas (A-Z), tie-break NIP
+  officers.sort(function (a, b) {
+    var na = (a.name && a.name !== '-') ? a.name : ('ZZZ_' + a.nip);
+    var nb = (b.name && b.name !== '-') ? b.name : ('ZZZ_' + b.nip);
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+    return a.nip < b.nip ? -1 : (a.nip > b.nip ? 1 : 0);
+  });
+  for (var oi2 = 0; oi2 < officers.length; oi2++) {
+    officers[oi2].no = oi2 + 1;
+  }
+
+  var dailyTotals = dateList.map(function (d) { return dailyMap[d]; });
+
+  return {
+    ok: true,
+    empty: false,
+    meta: meta,
+    preset: preset,
+    range: { from: from, to: to },
+    dates: dateList,
+    officers: officers,
+    dailyTotals: dailyTotals,
+    summary: {
+      totalOfficers: officers.length,
+      totalDocs: sumTotalDocs,
+      totalShifts: sumTotalShifts,
+      dhDocs: sumDhDocs,
+      pgDocs: sumPgDocs,
+      srDocs: sumSrDocs,
+      dhShifts: sumDhShifts,
+      pgShifts: sumPgShifts,
+      srShifts: sumSrShifts,
+      skippedRows: skippedRows,
+      dayCount: dateList.length
+    }
+  };
 }

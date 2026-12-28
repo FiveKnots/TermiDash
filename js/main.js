@@ -1,5 +1,5 @@
 import { Header } from './components/Header.js';
-import { Navigation, initNavigation } from './components/Navigation.js?v=20261228f';
+import { Navigation, initNavigation } from './components/Navigation.js?v=20261228i';
 import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js?v=20261228';
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
@@ -7,6 +7,7 @@ import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
 import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261228g';
 import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261228f';
 import { ImeiView, initImei, openImeiView } from './views/ImeiView.js?v=20261228h';
+import { AbsenPdttView, initAbsenPdtt, openAbsenPdtt } from './views/AbsenPdttView.js?v=20261228i';
 import { fetchGoogleSheetsData } from './api.js?v=20261228f';
 import { parseRows, today } from './utils.js';
 
@@ -104,6 +105,7 @@ const renderApp = () => {
       ${CommodityView()}
       ${PassengerLookupView()}
       ${ImeiView()}
+      ${AbsenPdttView()}
 
       <!-- Empty State -->
       <div id="empty-state" class="empty-state visible">
@@ -185,6 +187,8 @@ const initApp = async () => {
       openPassengerLookup();
     } else if (targetTab === 'imei') {
       openImeiView();
+    } else if (targetTab === 'pdtt') {
+      openAbsenPdtt();
     }
   });
 
@@ -192,6 +196,7 @@ const initApp = async () => {
   initCommodity(appState);
   initPassengerLookup();
   initImei(appState);
+  initAbsenPdtt();
 
   const loadingOverlay = document.getElementById('loading-overlay');
   if (loadingOverlay) loadingOverlay.classList.add('visible');

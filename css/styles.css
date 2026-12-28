@@ -2492,6 +2492,318 @@ input[type="date"].filter-input::-webkit-date-and-time-value {
   background: var(--surface-2);
 }
 
+/* ---- ABSEN PDTT (SHIFT MATRIX & WEEKLY ATTENDANCE) ---- */
+.pdtt-toolbar-box {
+  margin-bottom: 14px;
+}
+
+.pdtt-toolbar-row {
+  gap: 12px;
+}
+
+.pdtt-sig-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.pdtt-sig-toggle input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--navy);
+  cursor: pointer;
+}
+
+.pdtt-loading-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 36px 20px;
+}
+
+.pdtt-loading-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pdtt-loading-sub {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  max-width: 440px;
+}
+
+.pdtt-kpi-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 14px;
+}
+
+.pdtt-matrix-section {
+  margin-bottom: 14px;
+}
+
+.pdtt-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pdtt-shift-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.pdtt-chip-dh {
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+.pdtt-chip-pg {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.pdtt-chip-sr {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.pdtt-matrix-scroll {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  -webkit-overflow-scrolling: touch;
+}
+
+.pdtt-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.pdtt-matrix-table th,
+.pdtt-matrix-table td {
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 6px 6px;
+  vertical-align: middle;
+}
+
+.pdtt-matrix-table th:last-child,
+.pdtt-matrix-table td:last-child {
+  border-right: none;
+}
+
+.pdtt-matrix-table thead th {
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-weight: 700;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.pdtt-day-head {
+  padding: 6px 4px;
+  border-left: 2px solid var(--border-2);
+}
+
+.pdtt-day-dow {
+  display: block;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.pdtt-day-num {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pdtt-sh-head {
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  min-width: 34px;
+  padding: 4px 4px;
+}
+
+.pdtt-sh-dh { color: var(--blue); }
+.pdtt-sh-pg { color: var(--accent); }
+.pdtt-sh-sr { color: var(--green); }
+
+.pdtt-day-start {
+  border-left: 2px solid var(--border-2);
+}
+
+.pdtt-col-no {
+  width: 38px;
+  text-align: center;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+.pdtt-col-name {
+  min-width: 175px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.pdtt-col-nip {
+  min-width: 148px;
+  text-align: left;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.pdtt-col-sum {
+  min-width: 52px;
+  text-align: right;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.pdtt-col-sum.strong {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.pdtt-col-note {
+  min-width: 78px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.pdtt-cell {
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 5px 4px;
+}
+
+.pdtt-cell-zero {
+  color: var(--border-2);
+  user-select: none;
+}
+
+.pdtt-val {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  font-weight: 700;
+  font-size: 11px;
+  line-height: 1.25;
+}
+
+.pdtt-val-dh {
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+.pdtt-val-pg {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.pdtt-val-sr {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.pdtt-shift-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  color: var(--text);
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.pdtt-absen-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.pdtt-matrix-table tbody tr:hover {
+  background: var(--surface-2);
+}
+
+.pdtt-matrix-table tfoot td {
+  background: var(--surface-3);
+  font-weight: 700;
+  color: var(--text);
+  border-top: 2px solid var(--border-2);
+  border-bottom: none;
+  padding: 8px 6px;
+}
+
+.pdtt-foot-label {
+  text-align: left;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.pdtt-empty-row {
+  text-align: center;
+  padding: 22px 14px;
+  color: var(--text-dim);
+}
+
+.pdtt-roster-note {
+  margin-top: 10px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-dim);
+}
+
+.pdtt-org-muted {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.pdtt-daily-foot td {
+  background: var(--surface-3);
+  border-top: 2px solid var(--border-2);
+}
+
 /* ============================================================
    RESPONSIVE BREAKPOINTS (Tablet & Mobile-First Ergonomics)
    ============================================================ */
@@ -2518,7 +2830,8 @@ html, body {
 .lookup-search-grid,
 .lookup-doc-card,
 .imei-upload-grid,
-.imei-dropzone {
+.imei-dropzone,
+.pdtt-matrix-scroll {
   min-width: 0;
   max-width: 100%;
 }
@@ -2713,6 +3026,13 @@ html, body {
   .imei-admin-prompt { padding: 12px; }
   .imei-admin-pass-wrap { max-width: 100%; width: 100%; }
   .imei-admin-form-controls .btn { flex: 1; min-height: 40px; }
+
+  /* Absen PDTT mobile */
+  .pdtt-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pdtt-col-name { min-width: 145px; font-size: 11.5px; }
+  .pdtt-col-nip { min-width: 132px; font-size: 11px; }
+  .pdtt-legend { gap: 5px; }
+  .pdtt-shift-chip { font-size: 10.5px; padding: 3px 8px; }
 
   /* Pagination & Table Controls */
   .table-controls { width: 100%; }
