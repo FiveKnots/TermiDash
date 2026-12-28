@@ -18,7 +18,7 @@ import {
   callImeiApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261228c';
+} from '../auth.js?v=20261228d';
 import {
   IMEI_REKAM_HEADERS,
   IMEI_PENETAPAN_HEADERS,
@@ -33,7 +33,7 @@ import {
   saveImeiDatasetToDb,
   loadImeiDatasetFromDb,
   clearImeiDatasetFromDb,
-} from '../imeiParser.js?v=20261228c';
+} from '../imeiParser.js?v=20261228d';
 
 const PAGE_SIZE = 20;
 const UPLOAD_CHUNK_ROWS = 5000;

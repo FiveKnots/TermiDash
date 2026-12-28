@@ -17,7 +17,7 @@ export const COMMODITY_API_URL = 'https://script.google.com/macros/s/AKfycbzajMp
  * Example: 'https://script.google.com/macros/s/AKfycb.../exec'
  * See apps-script-imei/README.md for deployment steps.
  */
-export const IMEI_API_URL = '';
+export const IMEI_API_URL = 'https://script.google.com/macros/s/AKfycbylJMkEhMFipyIi8IQe_1xLleZZ7wbe6_Kerr1OgUYR7YJqV0kkrCw2bM60pzvJPBFD/exec';
 
 const SESSION_STORAGE_KEY = 'termidash_api_session_v2';
 const listeners = new Set();

@@ -12,7 +12,7 @@ import {
   callCommodityApi,
   renderAccessGate,
   wireAccessGate,
-} from '../auth.js?v=20261228c';
+} from '../auth.js?v=20261228d';
 
 const PAGE_SIZE = 20;
 const CHUNK_PAGES = 5;
