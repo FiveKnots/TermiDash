@@ -1,20 +1,22 @@
 /**
- * TermiDash IMEI — ImeiApiProxy.gs (v2 — Monthly-Sharded Drive Store)
+ * TermiDash IMEI — ImeiApiProxy.gs (v3 — Zero-OOM Server-Side Query + Monthly Shards)
  * ---------------------------------------------------------------------------
- * Private Backend API Proxy + Chunked Excel Upload/Merge Engine untuk
- * spreadsheet "TermiDash IMEI Live Database" (Restricted / Private).
+ * Private Backend API Proxy + Server-Side Analytics & Pagination + Chunked
+ * Excel Upload/Merge Engine untuk "TermiDash IMEI Live Database" (Restricted).
  *
- * Arsitektur v2 (Anti-Timeout & Anti-Batas 50 MB / 10 Juta Sel):
- *   1. Penyimpanan Fast Index dipecah PER BULAN (imei_shard_YYYY-MM.json.gz)
- *      di Google Drive privat + Manifest ringan (<4 KB) di Script Properties.
- *      Upload 1 bulan baru hanya memproses shard bulan tersebut (~3-15 detik),
- *      tidak lagi membaca/menulis ulang ratusan ribu baris bulan lain.
- *   2. Penulisan ke Google Sheet bersifat INCREMENTAL APPEND (hanya menambah
- *      baris baru tanpa clearContents seluruh sheet) dan otomatis menjaga
- *      kapasitas di bawah batas 10 juta sel Google Sheets.
- *   3. Tab REKAP dihitung instan dari statistik manifest bulanan (0,1 detik).
- *   4. Sinkronisasi perangkat klien bersifat incremental per bulan (`fetch_month`):
- *      HP/laptop hanya mengunduh bulan baru atau bulan yang berubah versinya.
+ * Arsitektur v3 (Anti-Crash Mobile & Latensi ~1-2 Detik):
+ *   1. ZERO-RAW-DOWNLOAD ke HP/Browser: Semua filter, agregasi KPI (dedup per QR),
+ *      4 grafik, leaderboard petugas, pengurutan, dan paginasi dijalankan di server.
+ *      Browser hanya menerima ~25 KB JSON (KPI + grafik + 100 baris chunk halaman).
+ *   2. Pre-Aggregated Summary Index (termidash_imei_summary_v3.json.gz, ~60 KB):
+ *      Menyimpan ringkasan analitik per bulan + 100 baris terbaru per bulan sehingga
+ *      tampilan awal ("Semua Periode" / "Bulan Terakhir") selesai dalam ~1 detik
+ *      tanpa mendekompresi shard penuh.
+ *   3. Monthly-Sharded Drive Store (termidash_imei_shard_YYYY-MM.json.gz):
+ *      Query berfilter/pencarian/sortir mendalam hanya membaca shard bulan yang
+ *      masuk rentang tanggal secara streaming (hemat RAM V8).
+ *   4. Upload Excel (Admin UPDATE) tetap cepat O(1 bulan) dengan incremental append
+ *      ke Google Sheet + proteksi batas 10 juta sel Google Sheets.
  */
 
 var TDI_CONFIG = {
@@ -31,7 +33,10 @@ var TDI_CONFIG = {
   READ_CHUNK_ROWS: 40000,
   WRITE_CHUNK_ROWS: 15000,
   MAX_SHEET_CELLS: 9200000,
-  SHARD_PREFIX: 'termidash_imei_shard_'
+  SHARD_PREFIX: 'termidash_imei_shard_',
+  SUMMARY_FILE_NAME: 'termidash_imei_summary_v3.json.gz',
+  SUMMARY_SAMPLE_ROWS: 100,
+  QUERY_CHUNK_SIZE: 100
 };
 
 var TDI_REKAM_HEADERS = [
@@ -105,7 +110,7 @@ function menuSetImeiApiCredentials_() {
 function menuRebuildImeiIndex_() {
   var res = rebuildImeiFastIndex();
   SpreadsheetApp.getUi().alert(
-    'Index Cepat Bulanan (v2) & tab REKAP selesai diperbarui!\n\n' +
+    'Index Cepat v3 (Server-Side Query + Summary Index) & REKAP selesai diperbarui!\n\n' +
     'Jumlah Bulan (Shards): ' + (res.months ? res.months.length : 0) + '\n' +
     'Data Rekam IMEI: ' + res.rekamCount + ' baris\n' +
     'Data Penetapan REGIM: ' + res.penetapanCount + ' baris\n' +
@@ -123,12 +128,14 @@ function menuRevokeImeiSessions_() {
 
 function doGet() {
   var manifest = tdiReadManifest_();
+  var props = PropertiesService.getScriptProperties();
   var monthList = manifest && manifest.months ? Object.keys(manifest.months).sort() : [];
   return tdiJson_({
     ok: true,
     service: 'TermiDash IMEI Private API',
-    version: 2,
+    version: 3,
     sharded: Boolean(manifest),
+    summaryIndex: Boolean(props.getProperty('IMEI_SUMMARY_FILE_ID')),
     months: monthList.length,
     dataVersion: manifest ? String(manifest.dataVersion || '0') : '0',
     status: 'ready'
@@ -155,8 +162,9 @@ function doPost(e) {
     }
 
     if (action === 'meta') return tdiJson_(tdiHandleMeta_());
+    if (action === 'query_imei') return tdiJson_(tdiHandleQueryImei_(req));
+    if (action === 'export_imei') return tdiJson_(tdiHandleExportImei_(req));
     if (action === 'fetch_month') return tdiJson_(tdiHandleFetchMonth_(req));
-    if (action === 'fetch_bundle') return tdiJson_(tdiHandleFetchBundleCompat_(req));
     if (action === 'upload_start') return tdiJson_(tdiHandleUploadStart_(req, session.u));
     if (action === 'upload_chunk') return tdiJson_(tdiHandleUploadChunk_(req));
     if (action === 'upload_commit') return tdiJson_(tdiHandleUploadCommit_(req, session.u));
@@ -331,6 +339,24 @@ function tdiIsoDate_(v) {
   return '';
 }
 
+function tdiShiftIso_(iso, deltaDays) {
+  if (!iso || iso.length < 10) return '';
+  var p = iso.split('-');
+  var dt = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2]) + Number(deltaDays || 0)));
+  var z = function (n) { return n < 10 ? '0' + n : '' + n; };
+  return dt.getUTCFullYear() + '-' + z(dt.getUTCMonth() + 1) + '-' + z(dt.getUTCDate());
+}
+
+function tdiParseTs_(val) {
+  if (!val) return 0;
+  var s = String(val).trim();
+  var m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (m) return Date.UTC(+m[3], +m[2] - 1, +m[1], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+  m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?/);
+  if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+  return 0;
+}
+
 function tdiMonthKey_(isoDate) {
   return (isoDate && isoDate.length >= 7) ? isoDate.slice(0, 7) : 'unknown';
 }
@@ -412,48 +438,438 @@ function tdiReadDriveGzipById_(fileId) {
   }
 }
 
-function tdiComputeMonthRekap_(rekamRows, penRows) {
-  var totalHkt = 0, bebasAwal = 0, potensiBayar = 0;
+// ---------------------------------------------------------------------------
+// Server-Side Analytics & Pre-Aggregated Monthly Summary Engine
+// ---------------------------------------------------------------------------
+
+function tdiFormatPenRowOut_(p) {
+  var dateStr = tdiIsoDate_(p[9]) || tdiIsoDate_(p[11]) || tdiIsoDate_(p[10]);
+  var tRek = tdiParseTs_(p[11]);
+  var tPen = tdiParseTs_(p[12]);
+  var sla = null;
+  if (tRek > 0 && tPen >= tRek) {
+    var diff = (tPen - tRek) / 60000;
+    if (diff <= 1440) sla = Math.round(diff * 10) / 10;
+  }
+  var jenisB = String(p[22] || '');
+  return {
+    dateStr: dateStr,
+    qrCode: p[1] || '-',
+    identitas: String(p[2] || '-').toUpperCase(),
+    nama: String(p[3] || '-').toUpperCase(),
+    kodeNegara: String(p[4] || '-').toUpperCase(),
+    noVoyage: String(p[5] || '-').toUpperCase(),
+    namaPetugas: String(p[7] || '-').toUpperCase(),
+    noPenyelesaian: p[8] || '-',
+    merkTipe: String(p[14] || '-').toUpperCase(),
+    storage: String(p[15] || '-').toUpperCase().replace(/\s+/g, '') || '-',
+    statusReg: String(p[17] || 'PENDING').toUpperCase(),
+    hargaPetugasUsd: tdiNum_(p[23]),
+    hargaRefStatus: String(p[24] || 'TIDAK ADA REFERENSI HARGA').toUpperCase(),
+    jenisPembebasan: jenisB,
+    isPmi: jenisB.toLowerCase().indexOf('migran') !== -1,
+    bm: Math.round(tdiNum_(p[25])),
+    ppn: Math.round(tdiNum_(p[26])),
+    pph: Math.round(tdiNum_(p[27])),
+    totalPungutan: Math.round(tdiNum_(p[28])),
+    slaMinutes: sla
+  };
+}
+
+function tdiFormatRekamRowOut_(r) {
+  var stAwal = String(r[8] || '-').toUpperCase();
+  var stPen = String(r[12] || '').toUpperCase();
+  return {
+    dateStr: tdiIsoDate_(r[2]) || tdiIsoDate_(r[4]),
+    waktuRekam: r[4] || '',
+    noDok: r[1] || '-',
+    qrCode: r[5] || '-',
+    paspor: String(r[3] || '-').toUpperCase(),
+    hkt1: String(r[10] || '-').toUpperCase(),
+    hkt2: String(r[11] || '').toUpperCase(),
+    statusAwal: stAwal,
+    statusPenelitian: stPen,
+    namaPetugas: String(r[7] || '-').toUpperCase()
+  };
+}
+
+function tdiTopMapEntries_(objMap, limit) {
+  var keys = Object.keys(objMap || {});
+  var arr = [];
+  for (var i = 0; i < keys.length; i++) arr.push({ name: keys[i], count: objMap[keys[i]] });
+  arr.sort(function (a, b) { return b.count - a.count; });
+  return limit ? arr.slice(0, limit) : arr;
+}
+
+function tdiComputeBucketMedian_(buckets, count) {
+  if (!count) return null;
+  var half = Math.floor(count / 2);
+  var keys = Object.keys(buckets || {}).map(Number).sort(function (a, b) { return a - b; });
+  var acc = 0;
+  for (var i = 0; i < keys.length; i++) {
+    acc += buckets[String(keys[i])] || 0;
+    if (acc > half) return keys[i];
+  }
+  return null;
+}
+
+/**
+ * Compute compact pre-aggregated summary for 1 month (used in Summary Index v3).
+ * Deduplicates pungutan & SLA per unique QR Code inside the month.
+ */
+function tdiBuildMonthSummaryObj_(ym, ver, rekamRows, penRows) {
   var minDate = '', maxDate = '';
-  var scan = function (d) {
+  var scanD = function (d) {
     if (!d) return;
     if (!minDate || d < minDate) minDate = d;
     if (!maxDate || d > maxDate) maxDate = d;
   };
+
+  var totalHkt = 0, bebasLangsung = 0, penelitian = 0;
+  var hasilBebas = 0, hasilBilling = 0, hasilBppm = 0, pending = 0;
+  var dailyMap = Object.create(null);
+  var officerMap = Object.create(null);
+  var deviceMapRekam = Object.create(null);
+  var deviceMapPen = Object.create(null);
+
   for (var i = 0; i < rekamRows.length; i++) {
-    if (rekamRows[i][10]) totalHkt++;
-    if (rekamRows[i][11]) totalHkt++;
-    if (String(rekamRows[i][8] || '').toUpperCase() === 'PEMBEBASAN') bebasAwal++;
-    else potensiBayar++;
-    scan(tdiIsoDate_(rekamRows[i][2]));
+    var r = rekamRows[i];
+    var h1 = String(r[10] || '').toUpperCase();
+    var h2 = String(r[11] || '').toUpperCase();
+    var devCnt = (h1 ? 1 : 0) + (h2 ? 1 : 0) || 1;
+    totalHkt += devCnt;
+
+    var stAwal = String(r[8] || '').toUpperCase();
+    var stPen = String(r[12] || '').toUpperCase();
+    if (stAwal === 'PEMBEBASAN') bebasLangsung++;
+    else {
+      penelitian++;
+      if (stPen === 'PEMBEBASAN') hasilBebas++;
+      else if (stPen === 'BILLING') hasilBilling++;
+      else if (stPen === 'BPPM') hasilBppm++;
+      else pending++;
+    }
+
+    var dStr = tdiIsoDate_(r[2]) || tdiIsoDate_(r[4]);
+    scanD(dStr);
+    if (dStr) {
+      if (!dailyMap[dStr]) dailyMap[dStr] = { date: dStr, regCount: 0, hktCount: 0, pungutan: 0 };
+      dailyMap[dStr].regCount++;
+      dailyMap[dStr].hktCount += devCnt;
+    }
+
+    var offName = String(r[7] || '').toUpperCase();
+    if (offName && offName !== '-') {
+      if (!officerMap[offName]) {
+        officerMap[offName] = { name: offName, nip: String(r[6] || ''), rekamCount: 0, penQrCount: 0, penHkt: 0, billingCount: 0, underRef: 0, pungutan: 0, slaSum: 0, slaCount: 0 };
+      }
+      officerMap[offName].rekamCount++;
+      if (!officerMap[offName].nip && r[6]) officerMap[offName].nip = String(r[6]);
+    }
+
+    if (h1 && h1 !== '-') deviceMapRekam[h1] = (deviceMapRekam[h1] || 0) + 1;
+    if (h2 && h2 !== '-') deviceMapRekam[h2] = (deviceMapRekam[h2] || 0) + 1;
   }
-  var hasRef = 0, noRef = 0, over500 = 0, under500 = 0;
+
+  var regStatus = { PEMBEBASAN: 0, BILLING: 0, BPPM: 0, PENDING: 0 };
+  var refStatus = { SAMA: 0, LEBIH_BESAR: 0, LEBIH_KECIL: 0, TIDAK_ADA: 0 };
+  var priceOver500 = 0, priceUnderOrEq500 = 0;
+  var pmiDevices = 0;
+  var pmiQrSet = Object.create(null);
+  var voyageMap = Object.create(null);
+  var countryMap = Object.create(null);
+  var seenDocs = Object.create(null);
+  var offQrSeen = Object.create(null);
+  var slaBuckets = Object.create(null);
+  var slaSum = 0, slaCount = 0;
+
   for (var j = 0; j < penRows.length; j++) {
-    var ref = String(penRows[j][24] || '').toUpperCase();
-    if (ref && ref !== 'TIDAK ADA REFERENSI HARGA') hasRef++;
-    else noRef++;
-    var usd = tdiNum_(penRows[j][23]);
-    if (usd > 500) over500++;
-    else if (usd > 0) under500++;
-    scan(tdiIsoDate_(penRows[j][9]) || tdiIsoDate_(penRows[j][11]));
+    var p = penRows[j];
+    var pDate = tdiIsoDate_(p[9]) || tdiIsoDate_(p[11]) || tdiIsoDate_(p[10]);
+    scanD(pDate);
+
+    var stReg = String(p[17] || 'PENDING').toUpperCase();
+    if (stReg === 'PEMBEBASAN') regStatus.PEMBEBASAN++;
+    else if (stReg === 'BILLING') regStatus.BILLING++;
+    else if (stReg === 'BPPM') regStatus.BPPM++;
+    else regStatus.PENDING++;
+
+    var refRaw = String(p[24] || 'TIDAK ADA REFERENSI HARGA').toUpperCase();
+    if (refRaw === 'SAMA DENGAN REFERENSI') refStatus.SAMA++;
+    else if (refRaw === 'LEBIH BESAR DARI REFERENSI') refStatus.LEBIH_BESAR++;
+    else if (refRaw === 'LEBIH KECIL DARI REFERENSI') refStatus.LEBIH_KECIL++;
+    else refStatus.TIDAK_ADA++;
+
+    var usd = tdiNum_(p[23]);
+    if (usd > 500) priceOver500++;
+    else if (usd > 0) priceUnderOrEq500++;
+
+    var qrKey = String(p[1] || p[8] || (String(p[2] || '') + '|' + pDate + '|' + String(p[11] || '')));
+    if (String(p[22] || '').toLowerCase().indexOf('migran') !== -1) {
+      pmiDevices++;
+      pmiQrSet[qrKey] = true;
+    }
+
+    var merk = String(p[14] || '').toUpperCase();
+    if (merk && merk !== '-') deviceMapPen[merk] = (deviceMapPen[merk] || 0) + 1;
+    var voy = String(p[5] || '').toUpperCase();
+    if (voy && voy !== '-') voyageMap[voy] = (voyageMap[voy] || 0) + 1;
+    var ctry = String(p[4] || '').toUpperCase();
+    if (ctry && ctry !== '-') {
+      var cNorm = ctry === 'ID' ? 'IDN' : ctry;
+      countryMap[cNorm] = (countryMap[cNorm] || 0) + 1;
+    }
+
+    var bm = Math.round(tdiNum_(p[25]));
+    var ppn = Math.round(tdiNum_(p[26]));
+    var pph = Math.round(tdiNum_(p[27]));
+    var totP = Math.round(tdiNum_(p[28]));
+    var pOff = String(p[7] || '').toUpperCase();
+
+    var tRek = tdiParseTs_(p[11]);
+    var tPen = tdiParseTs_(p[12]);
+    var sla = null;
+    if (tRek > 0 && tPen >= tRek) {
+      var dm = (tPen - tRek) / 60000;
+      if (dm <= 1440) sla = Math.round(dm * 10) / 10;
+    }
+
+    if (!seenDocs[qrKey]) {
+      seenDocs[qrKey] = { bm: bm, ppn: ppn, pph: pph, totalPungutan: totP, dateStr: pDate, officer: pOff };
+      if (sla !== null) {
+        slaSum += sla;
+        slaCount++;
+        var bKey = String(Math.round(sla));
+        slaBuckets[bKey] = (slaBuckets[bKey] || 0) + 1;
+      }
+    } else if (totP > seenDocs[qrKey].totalPungutan) {
+      seenDocs[qrKey].bm = bm;
+      seenDocs[qrKey].ppn = ppn;
+      seenDocs[qrKey].pph = pph;
+      seenDocs[qrKey].totalPungutan = totP;
+    }
+
+    if (pOff && pOff !== '-') {
+      if (!officerMap[pOff]) {
+        officerMap[pOff] = { name: pOff, nip: String(p[6] || ''), rekamCount: 0, penQrCount: 0, penHkt: 0, billingCount: 0, underRef: 0, pungutan: 0, slaSum: 0, slaCount: 0 };
+      }
+      var o = officerMap[pOff];
+      if (!o.nip && p[6]) o.nip = String(p[6]);
+      o.penHkt++;
+      if (refRaw === 'LEBIH KECIL DARI REFERENSI') o.underRef++;
+      var oqKey = pOff + '||' + qrKey;
+      if (!offQrSeen[oqKey]) {
+        offQrSeen[oqKey] = true;
+        o.penQrCount++;
+        if (stReg === 'BILLING' || stReg === 'BPPM') o.billingCount++;
+        if (sla !== null) { o.slaSum += sla; o.slaCount++; }
+      }
+    }
   }
+
+  var totalBm = 0, totalPpn = 0, totalPph = 0, totalPungutan = 0, paidDocCount = 0;
+  var docKeys = Object.keys(seenDocs);
+  for (var dk = 0; dk < docKeys.length; dk++) {
+    var doc = seenDocs[docKeys[dk]];
+    totalBm += doc.bm;
+    totalPpn += doc.ppn;
+    totalPph += doc.pph;
+    totalPungutan += doc.totalPungutan;
+    if (doc.totalPungutan > 0) paidDocCount++;
+    if (doc.dateStr) {
+      if (!dailyMap[doc.dateStr]) dailyMap[doc.dateStr] = { date: doc.dateStr, regCount: 0, hktCount: 0, pungutan: 0 };
+      dailyMap[doc.dateStr].pungutan += doc.totalPungutan;
+      if (rekamRows.length === 0) dailyMap[doc.dateStr].regCount++;
+    }
+    if (doc.officer && officerMap[doc.officer]) {
+      officerMap[doc.officer].pungutan += doc.totalPungutan;
+    }
+  }
+
+  var dailyList = Object.keys(dailyMap).sort().map(function (d) { return dailyMap[d]; });
+  var activeDevMap = Object.keys(deviceMapRekam).length > 0 ? deviceMapRekam : deviceMapPen;
+
+  // Keep top 25 devices/voyages/countries to keep summary JSON tiny (<15 KB/month!)
+  var compactMap = function (m, lim) {
+    var top = tdiTopMapEntries_(m, lim);
+    var res = {};
+    for (var k = 0; k < top.length; k++) res[top[k].name] = top[k].count;
+    return res;
+  };
+
+  var limSample = TDI_CONFIG.SUMMARY_SAMPLE_ROWS;
+  var samplePen = penRows.slice(0, limSample).map(tdiFormatPenRowOut_);
+  var sampleRek = rekamRows.slice(0, limSample).map(tdiFormatRekamRowOut_);
+
   return {
+    ym: ym,
+    ver: String(ver || '1'),
+    rekamCount: rekamRows.length,
+    penCount: penRows.length,
     minDate: minDate,
     maxDate: maxDate,
     rekap: {
       totalHkt: totalHkt,
-      bebasAwal: bebasAwal,
-      potensiBayar: potensiBayar,
-      hasRef: hasRef,
-      noRef: noRef,
-      over500: over500,
-      under500: under500
-    }
+      bebasAwal: bebasLangsung,
+      potensiBayar: penelitian,
+      hasRef: refStatus.SAMA + refStatus.LEBIH_BESAR + refStatus.LEBIH_KECIL,
+      noRef: refStatus.TIDAK_ADA,
+      over500: priceOver500,
+      under500: priceUnderOrEq500
+    },
+    analytics: {
+      totalRegistrations: rekamRows.length > 0 ? rekamRows.length : docKeys.length,
+      totalHkt: totalHkt > 0 ? totalHkt : penRows.length,
+      totalPenetapanHkt: penRows.length,
+      uniquePenetapanQr: docKeys.length,
+      rekamFunnel: {
+        bebasLangsung: bebasLangsung,
+        penelitian: penelitian,
+        hasilBebas: hasilBebas,
+        hasilBilling: hasilBilling,
+        hasilBppm: hasilBppm,
+        pending: pending
+      },
+      regStatusCounts: regStatus,
+      refStatusCounts: refStatus,
+      priceOver500: priceOver500,
+      priceUnderOrEq500: priceUnderOrEq500,
+      pmiDevices: pmiDevices,
+      pmiQrCount: Object.keys(pmiQrSet).length,
+      totalBm: totalBm,
+      totalPpn: totalPpn,
+      totalPph: totalPph,
+      totalPungutan: totalPungutan,
+      paidDocCount: paidDocCount,
+      slaSum: Math.round(slaSum * 10) / 10,
+      slaCount: slaCount,
+      slaBuckets: slaBuckets,
+      dailySeries: dailyList,
+      deviceMap: compactMap(activeDevMap, 30),
+      voyageMap: compactMap(voyageMap, 30),
+      countryMap: compactMap(countryMap, 25),
+      officersMap: officerMap
+    },
+    samplePenetapan: samplePen,
+    sampleRekam: sampleRek
   };
 }
 
+/**
+ * Merge multiple pre-aggregated monthly summaries into 1 dashboard analytics object (<5 ms!).
+ */
+function tdiMergeMonthSummaries_(monthSummaryList) {
+  var out = {
+    totalRegistrations: 0, totalHkt: 0, totalPenetapanHkt: 0, uniquePenetapanQr: 0,
+    rekamFunnel: { bebasLangsung: 0, penelitian: 0, hasilBebas: 0, hasilBilling: 0, hasilBppm: 0, pending: 0 },
+    regStatusCounts: { PEMBEBASAN: 0, BILLING: 0, BPPM: 0, PENDING: 0 },
+    refStatusCounts: { SAMA: 0, LEBIH_BESAR: 0, LEBIH_KECIL: 0, TIDAK_ADA: 0 },
+    priceOver500: 0, priceUnderOrEq500: 0, pmiDevices: 0, pmiQrCount: 0,
+    totalBm: 0, totalPpn: 0, totalPph: 0, totalPungutan: 0, paidDocCount: 0
+  };
+  var dailySeries = [];
+  var devMap = Object.create(null);
+  var voyMap = Object.create(null);
+  var ctryMap = Object.create(null);
+  var offMap = Object.create(null);
+  var slaBuckets = Object.create(null);
+  var slaSum = 0, slaCount = 0;
+
+  for (var i = 0; i < monthSummaryList.length; i++) {
+    var a = monthSummaryList[i].analytics;
+    if (!a) continue;
+    out.totalRegistrations += a.totalRegistrations || 0;
+    out.totalHkt += a.totalHkt || 0;
+    out.totalPenetapanHkt += a.totalPenetapanHkt || 0;
+    out.uniquePenetapanQr += a.uniquePenetapanQr || 0;
+
+    ['bebasLangsung', 'penelitian', 'hasilBebas', 'hasilBilling', 'hasilBppm', 'pending'].forEach(function (k) {
+      out.rekamFunnel[k] += (a.rekamFunnel && a.rekamFunnel[k]) || 0;
+    });
+    ['PEMBEBASAN', 'BILLING', 'BPPM', 'PENDING'].forEach(function (k) {
+      out.regStatusCounts[k] += (a.regStatusCounts && a.regStatusCounts[k]) || 0;
+    });
+    ['SAMA', 'LEBIH_BESAR', 'LEBIH_KECIL', 'TIDAK_ADA'].forEach(function (k) {
+      out.refStatusCounts[k] += (a.refStatusCounts && a.refStatusCounts[k]) || 0;
+    });
+
+    out.priceOver500 += a.priceOver500 || 0;
+    out.priceUnderOrEq500 += a.priceUnderOrEq500 || 0;
+    out.pmiDevices += a.pmiDevices || 0;
+    out.pmiQrCount += a.pmiQrCount || 0;
+    out.totalBm += a.totalBm || 0;
+    out.totalPpn += a.totalPpn || 0;
+    out.totalPph += a.totalPph || 0;
+    out.totalPungutan += a.totalPungutan || 0;
+    out.paidDocCount += a.paidDocCount || 0;
+    slaSum += a.slaSum || 0;
+    slaCount += a.slaCount || 0;
+
+    if (a.slaBuckets) {
+      Object.keys(a.slaBuckets).forEach(function (bk) {
+        slaBuckets[bk] = (slaBuckets[bk] || 0) + a.slaBuckets[bk];
+      });
+    }
+    if (a.dailySeries) {
+      for (var ds = 0; ds < a.dailySeries.length; ds++) dailySeries.push(a.dailySeries[ds]);
+    }
+    if (a.deviceMap) Object.keys(a.deviceMap).forEach(function (k) { devMap[k] = (devMap[k] || 0) + a.deviceMap[k]; });
+    if (a.voyageMap) Object.keys(a.voyageMap).forEach(function (k) { voyMap[k] = (voyMap[k] || 0) + a.voyageMap[k]; });
+    if (a.countryMap) Object.keys(a.countryMap).forEach(function (k) { ctryMap[k] = (ctryMap[k] || 0) + a.countryMap[k]; });
+    if (a.officersMap) {
+      Object.keys(a.officersMap).forEach(function (k) {
+        var s = a.officersMap[k];
+        if (!offMap[k]) {
+          offMap[k] = { name: s.name, nip: s.nip || '-', rekamCount: 0, penQrCount: 0, penHkt: 0, billingCount: 0, underRef: 0, pungutan: 0, slaSum: 0, slaCount: 0 };
+        }
+        var d = offMap[k];
+        if ((!d.nip || d.nip === '-') && s.nip) d.nip = s.nip;
+        d.rekamCount += s.rekamCount || 0;
+        d.penQrCount += s.penQrCount || 0;
+        d.penHkt += s.penHkt || 0;
+        d.billingCount += s.billingCount || 0;
+        d.underRef += s.underRef || 0;
+        d.pungutan += s.pungutan || 0;
+        d.slaSum += s.slaSum || 0;
+        d.slaCount += s.slaCount || 0;
+      });
+    }
+  }
+
+  dailySeries.sort(function (a, b) { return a.date > b.date ? 1 : (a.date < b.date ? -1 : 0); });
+  var hasRefCount = out.refStatusCounts.SAMA + out.refStatusCounts.LEBIH_BESAR + out.refStatusCounts.LEBIH_KECIL;
+  var totalRefEval = hasRefCount + out.refStatusCounts.TIDAK_ADA;
+
+  out.hasRefCount = hasRefCount;
+  out.totalRefEvaluated = totalRefEval;
+  out.hasRefPct = totalRefEval > 0 ? (hasRefCount / totalRefEval) * 100 : 0;
+  out.underRefPct = hasRefCount > 0 ? (out.refStatusCounts.LEBIH_KECIL / hasRefCount) * 100 : 0;
+  out.medianSla = tdiComputeBucketMedian_(slaBuckets, slaCount);
+  out.avgSla = slaCount > 0 ? Math.round((slaSum / slaCount) * 10) / 10 : null;
+  out.dailySeries = dailySeries;
+  out.topDevices = tdiTopMapEntries_(devMap, 10);
+  out.topVoyages = tdiTopMapEntries_(voyMap, 10);
+  out.topCountries = tdiTopMapEntries_(ctryMap, 10);
+  out.officers = Object.keys(offMap).map(function (k) {
+    var o = offMap[k];
+    return {
+      name: o.name,
+      nip: o.nip || '-',
+      rekamCount: o.rekamCount,
+      penQrCount: o.penQrCount,
+      penHkt: o.penHkt,
+      billingCount: o.billingCount,
+      underRef: o.underRef,
+      pungutan: o.pungutan,
+      medianSla: o.slaCount > 0 ? Math.round((o.slaSum / o.slaCount) * 10) / 10 : null
+    };
+  });
+
+  return out;
+}
+
 // ---------------------------------------------------------------------------
-// Manifest Management (Script Properties — <4 KB!)
+// Manifest & Summary File Persistence
 // ---------------------------------------------------------------------------
 
 function tdiReadManifest_() {
@@ -476,6 +892,20 @@ function tdiSaveManifest_(manifest) {
     IMEI_META_JSON: JSON.stringify(meta)
   });
   return meta;
+}
+
+function tdiReadSummaryIndex_() {
+  var fileId = PropertiesService.getScriptProperties().getProperty('IMEI_SUMMARY_FILE_ID');
+  if (!fileId) return null;
+  return tdiReadDriveGzipById_(fileId);
+}
+
+function tdiSaveSummaryIndex_(summaryIdx) {
+  var props = PropertiesService.getScriptProperties();
+  var oldId = props.getProperty('IMEI_SUMMARY_FILE_ID');
+  var newId = tdiWriteDriveGzip_(TDI_CONFIG.SUMMARY_FILE_NAME, summaryIdx, oldId);
+  props.setProperty('IMEI_SUMMARY_FILE_ID', newId);
+  return newId;
 }
 
 function tdiBuildMetaFromManifest_(manifest) {
@@ -501,7 +931,7 @@ function tdiBuildMetaFromManifest_(manifest) {
   }
   return {
     ok: true,
-    version: 2,
+    version: 3,
     dataVersion: String(manifest.dataVersion || '1'),
     rekamCount: rekamTotal,
     penetapanCount: penTotal,
@@ -550,6 +980,9 @@ function tdiUpdateRekapFromManifest_(ss, manifest, sheetNote) {
   var sh = ss.getSheetByName(TDI_CONFIG.REKAP_SHEET);
   if (!sh) sh = ss.insertSheet(TDI_CONFIG.REKAP_SHEET);
   sh.clearContents();
+  // Ensure numeric cells never inherit date formatting
+  sh.getRange(2, 2, 9, 1).setNumberFormat('#,##0');
+  sh.getRange(11, 2, 1, 1).setNumberFormat('@');
   sh.getRange(1, 1, rekapRows.length, 3).setValues(rekapRows);
   sh.setFrozenRows(1);
 }
@@ -561,18 +994,14 @@ function tdiUpdateRekapFromManifest_(ss, manifest, sheetNote) {
 function tdiTrimUnusedColumns_(sh, neededCols) {
   try {
     var maxCols = sh.getMaxColumns();
-    if (maxCols > neededCols) {
-      sh.deleteColumns(neededCols + 1, maxCols - neededCols);
-    }
+    if (maxCols > neededCols) sh.deleteColumns(neededCols + 1, maxCols - neededCols);
   } catch (_) {}
 }
 
 function tdiEstimateSpreadsheetCells_(ss) {
   var total = 0;
   var sheets = ss.getSheets();
-  for (var i = 0; i < sheets.length; i++) {
-    total += sheets[i].getMaxRows() * sheets[i].getMaxColumns();
-  }
+  for (var i = 0; i < sheets.length; i++) total += sheets[i].getMaxRows() * sheets[i].getMaxColumns();
   return total;
 }
 
@@ -589,16 +1018,10 @@ function tdiAppendSheetRows_(ss, sheetName, headers, newRows, textCols1Based) {
   var lastRow = Math.max(1, sh.getLastRow());
   var neededExtraRows = Math.max(0, (lastRow + newRows.length) - sh.getMaxRows());
   var projectedCells = tdiEstimateSpreadsheetCells_(ss) + neededExtraRows * headers.length;
-  if (projectedCells > TDI_CONFIG.MAX_SHEET_CELLS) {
-    return false; // Mendekati batas 10 juta sel Google Sheets — aman di Drive Shards privat
-  }
+  if (projectedCells > TDI_CONFIG.MAX_SHEET_CELLS) return false;
 
-  if (neededExtraRows > 0) {
-    sh.insertRowsAfter(sh.getMaxRows(), neededExtraRows);
-  }
-
+  if (neededExtraRows > 0) sh.insertRowsAfter(sh.getMaxRows(), neededExtraRows);
   var startRow = lastRow + 1;
-  // Format teks hanya untuk kolom berisiko leading zero pada baris baru saja (cepat!)
   for (var c = 0; c < textCols1Based.length; c++) {
     sh.getRange(startRow, textCols1Based[c], newRows.length, 1).setNumberFormat('@');
   }
@@ -623,9 +1046,7 @@ function tdiReplaceSheetRows_(ss, sheetName, headers, rows, textCols1Based) {
   var projectedCells = tdiEstimateSpreadsheetCells_(ss) + Math.max(0, (rows.length + 1) - sh.getMaxRows()) * headers.length;
   if (projectedCells > TDI_CONFIG.MAX_SHEET_CELLS) return false;
 
-  if (sh.getMaxRows() < rows.length + 1) {
-    sh.insertRowsAfter(sh.getMaxRows(), (rows.length + 1) - sh.getMaxRows());
-  }
+  if (sh.getMaxRows() < rows.length + 1) sh.insertRowsAfter(sh.getMaxRows(), (rows.length + 1) - sh.getMaxRows());
   for (var c = 0; c < textCols1Based.length; c++) {
     sh.getRange(2, textCols1Based[c], rows.length, 1).setNumberFormat('@');
   }
@@ -717,7 +1138,7 @@ function tdiMergeMonthData_(existingRekam, incomingRekam, existingPen, incomingP
 }
 
 // ---------------------------------------------------------------------------
-// Fast Index Builder (Chunked Sheet Read -> Monthly Drive Shards)
+// Fast Index Builder v3 (Builds Monthly Shards + Pre-Aggregated Summary Index)
 // ---------------------------------------------------------------------------
 
 function rebuildImeiFastIndex() {
@@ -762,7 +1183,6 @@ function rebuildImeiFastIndex() {
     }
   }
 
-  // Trash old shards & legacy monolithic bundle
   var props = PropertiesService.getScriptProperties();
   var oldManifest = tdiReadManifest_();
   var oldMonolithId = props.getProperty('IMEI_BUNDLE_FILE_ID');
@@ -777,40 +1197,36 @@ function rebuildImeiFastIndex() {
   var monthKeys = Object.keys(allMonthsSet).sort();
 
   var nextDataVer = String((Number(props.getProperty('IMEI_DATA_VER') || '0') || 0) + 1);
-  var newManifest = {
-    version: 2,
-    dataVersion: nextDataVer,
-    updatedAt: tdiNowWib_(),
-    months: {}
-  };
+  var newManifest = { version: 3, dataVersion: nextDataVer, updatedAt: tdiNowWib_(), months: {} };
+  var newSummaryIdx = { version: 3, dataVersion: nextDataVer, updatedAt: newManifest.updatedAt, months: {} };
 
   for (var m = 0; m < monthKeys.length; m++) {
     var ymKey = monthKeys[m];
     var merged = tdiMergeMonthData_([], byMonthRekam[ymKey] || [], [], byMonthPen[ymKey] || []);
-    var stats = tdiComputeMonthRekap_(merged.finalRekam, merged.finalPen);
+    var mSummary = tdiBuildMonthSummaryObj_(ymKey, nextDataVer, merged.finalRekam, merged.finalPen);
+
     var oldShardId = (oldManifest && oldManifest.months && oldManifest.months[ymKey])
       ? oldManifest.months[ymKey].fileId
       : null;
 
-    var shardObj = {
-      version: 2,
-      ym: ymKey,
-      rekamRows: merged.finalRekam,
-      penetapanRows: merged.finalPen
-    };
-    var fileId = tdiWriteDriveGzip_(TDI_CONFIG.SHARD_PREFIX + ymKey + '.json.gz', shardObj, oldShardId);
+    var fileId = tdiWriteDriveGzip_(
+      TDI_CONFIG.SHARD_PREFIX + ymKey + '.json.gz',
+      { version: 3, ym: ymKey, rekamRows: merged.finalRekam, penetapanRows: merged.finalPen },
+      oldShardId
+    );
+
     newManifest.months[ymKey] = {
       fileId: fileId,
       ver: nextDataVer,
       rekamCount: merged.finalRekam.length,
       penCount: merged.finalPen.length,
-      minDate: stats.minDate,
-      maxDate: stats.maxDate,
-      rekap: stats.rekap
+      minDate: mSummary.minDate,
+      maxDate: mSummary.maxDate,
+      rekap: mSummary.rekap
     };
+    newSummaryIdx.months[ymKey] = mSummary;
   }
 
-  // Trash any old month shard no longer present
   if (oldManifest && oldManifest.months) {
     Object.keys(oldManifest.months).forEach(function (oldYm) {
       if (!newManifest.months[oldYm] && oldManifest.months[oldYm].fileId) {
@@ -819,19 +1235,516 @@ function rebuildImeiFastIndex() {
     });
   }
 
+  tdiSaveSummaryIndex_(newSummaryIdx);
   var meta = tdiSaveManifest_(newManifest);
-  tdiUpdateRekapFromManifest_(ss, newManifest, 'Index v2 (' + monthKeys.length + ' bulan)');
+  tdiUpdateRekapFromManifest_(ss, newManifest, 'Index v3 (' + monthKeys.length + ' bulan)');
   return meta;
 }
 
+/**
+ * Fast summary-index builder from existing v2 Drive shards (if summary file doesn't exist yet).
+ */
+function tdiEnsureSummaryIndex_(manifest) {
+  var existing = tdiReadSummaryIndex_();
+  if (existing && existing.months && String(existing.dataVersion || '') === String(manifest.dataVersion || '')) {
+    return existing;
+  }
+  var sumIdx = { version: 3, dataVersion: String(manifest.dataVersion || '1'), updatedAt: manifest.updatedAt || tdiNowWib_(), months: {} };
+  var keys = Object.keys(manifest.months || {}).sort();
+  for (var i = 0; i < keys.length; i++) {
+    var ym = keys[i];
+    var info = manifest.months[ym];
+    var shard = info && info.fileId ? tdiReadDriveGzipById_(info.fileId) : null;
+    if (shard) {
+      sumIdx.months[ym] = tdiBuildMonthSummaryObj_(ym, info.ver, shard.rekamRows || [], shard.penetapanRows || []);
+    }
+  }
+  tdiSaveSummaryIndex_(sumIdx);
+  return sumIdx;
+}
+
 // ---------------------------------------------------------------------------
-// API Read Endpoints (Zero-Spreadsheet-on-Read!)
+// v3 ZERO-OOM SERVER-SIDE QUERY ENGINE (Returns ~25 KB JSON!)
 // ---------------------------------------------------------------------------
 
 function tdiHandleMeta_() {
   var manifest = tdiReadManifest_();
   if (manifest) return tdiBuildMetaFromManifest_(manifest);
   return rebuildImeiFastIndex();
+}
+
+function tdiResolveQueryRange_(preset, dateFrom, dateTo, minDate, maxDate) {
+  var p = String(preset || '').toLowerCase();
+  if (p === 'all') return { from: minDate || '', to: maxDate || '' };
+  if (maxDate) {
+    if (p === 'today') return { from: maxDate, to: maxDate };
+    if (p === '7d') return { from: tdiShiftIso_(maxDate, -6), to: maxDate };
+    if (p === '30d') return { from: tdiShiftIso_(maxDate, -29), to: maxDate };
+    if (p === 'month') return { from: maxDate.slice(0, 7) + '-01', to: maxDate };
+  }
+  return { from: String(dateFrom || ''), to: String(dateTo || '') };
+}
+
+function tdiHandleQueryImei_(req) {
+  var manifest = tdiReadManifest_();
+  if (!manifest) {
+    rebuildImeiFastIndex();
+    manifest = tdiReadManifest_();
+  }
+  if (!manifest || !manifest.months || Object.keys(manifest.months).length === 0) {
+    return { ok: true, empty: true, meta: { dataVersion: '0', rekamCount: 0, penetapanCount: 0, minDate: '', maxDate: '', months: [] } };
+  }
+
+  var meta = tdiBuildMetaFromManifest_(manifest);
+  var preset = String(req.preset || '').toLowerCase();
+  var range = tdiResolveQueryRange_(preset, req.dateFrom, req.dateTo, meta.minDate, meta.maxDate);
+  var from = range.from;
+  var to = range.to;
+  var status = String(req.status || 'ALL').toUpperCase();
+  var refFilter = String(req.ref || 'ALL').toUpperCase();
+  var q = String(req.search || '').trim().toLowerCase();
+  var subtab = String(req.subtab || 'penetapan').toLowerCase();
+  var sortMode = String(req.sort || 'date').toLowerCase();
+  var page = Math.max(1, Number(req.page) || 1);
+  var pageSize = 20;
+  var chunkSize = TDI_CONFIG.QUERY_CHUNK_SIZE; // 100 rows = 5 pages
+  var chunkStart = Math.floor(((page - 1) * pageSize) / chunkSize) * chunkSize;
+
+  var allMonthKeys = Object.keys(manifest.months).sort();
+  var matchingMonths = allMonthKeys.filter(function (ym) {
+    var info = manifest.months[ym];
+    if (from && info.maxDate && info.maxDate < from) return false;
+    if (to && info.minDate && info.minDate > to) return false;
+    return true;
+  });
+
+  // FAST PATH (~1s!): No status/ref/search filter + full-month alignment + within first 100 rows (date sort) OR officers subtab
+  var isWholeMonthRange = true;
+  for (var wm = 0; wm < matchingMonths.length; wm++) {
+    var mi = manifest.months[matchingMonths[wm]];
+    if (from && mi.minDate && from > mi.minDate) { isWholeMonthRange = false; break; }
+    if (to && mi.maxDate && to < mi.maxDate) { isWholeMonthRange = false; break; }
+  }
+
+  var canUseSummaryFastPath =
+    status === 'ALL' &&
+    refFilter === 'ALL' &&
+    !q &&
+    isWholeMonthRange &&
+    (subtab === 'officers' || (sortMode === 'date' && chunkStart === 0));
+
+  if (canUseSummaryFastPath) {
+    var sumIdx = tdiEnsureSummaryIndex_(manifest);
+    var selectedSummaries = [];
+    for (var si = 0; si < matchingMonths.length; si++) {
+      if (sumIdx.months[matchingMonths[si]]) selectedSummaries.push(sumIdx.months[matchingMonths[si]]);
+    }
+    var mergedAnalytics = tdiMergeMonthSummaries_(selectedSummaries);
+
+    // Collect top 100 latest rows across matching months (descending month order)
+    var tableRows = [];
+    var tableTotal = 0;
+    if (subtab === 'officers') {
+      var offs = mergedAnalytics.officers.slice().sort(function (a, b) {
+        if (sortMode === 'underref') return b.underRef - a.underRef || b.penQrCount - a.penQrCount;
+        if (sortMode === 'pungutan') return b.pungutan - a.pungutan;
+        return (b.penQrCount + b.rekamCount) - (a.penQrCount + a.rekamCount);
+      });
+      tableTotal = offs.length;
+      tableRows = offs.slice(chunkStart, chunkStart + chunkSize);
+    } else {
+      var revMonths = matchingMonths.slice().reverse();
+      for (var rm = 0; rm < revMonths.length && tableRows.length < chunkSize; rm++) {
+        var ms = sumIdx.months[revMonths[rm]];
+        if (!ms) continue;
+        var src = subtab === 'rekam' ? (ms.sampleRekam || []) : (ms.samplePenetapan || []);
+        for (var sr = 0; sr < src.length && tableRows.length < chunkSize; sr++) {
+          tableRows.push(src[sr]);
+        }
+      }
+      tableTotal = subtab === 'rekam' ? mergedAnalytics.totalRegistrations : mergedAnalytics.totalPenetapanHkt;
+    }
+
+    // Strip heavy officers array from analytics payload when not needed
+    var lightAnalytics = tdiShallowCloneWithoutOfficers_(mergedAnalytics);
+
+    return {
+      ok: true,
+      fastPath: true,
+      meta: meta,
+      resolvedFrom: from,
+      resolvedTo: to,
+      filteredRekamCount: mergedAnalytics.totalRegistrations,
+      filteredPenetapanCount: mergedAnalytics.totalPenetapanHkt,
+      analytics: lightAnalytics,
+      subtab: subtab,
+      chunkStart: chunkStart,
+      tableTotal: tableTotal,
+      tableRows: tableRows
+    };
+  }
+
+  // STREAMING SHARD PATH: Load ONLY matching month shard(s) 1-by-1 so RAM stays tiny!
+  var filteredRekamOut = [];
+  var filteredPenOut = [];
+  var totalHkt = 0, bebasLangsung = 0, penelitian = 0;
+  var hasilBebas = 0, hasilBilling = 0, hasilBppm = 0, pending = 0;
+  var regStatus = { PEMBEBASAN: 0, BILLING: 0, BPPM: 0, PENDING: 0 };
+  var refStatus = { SAMA: 0, LEBIH_BESAR: 0, LEBIH_KECIL: 0, TIDAK_ADA: 0 };
+  var priceOver500 = 0, priceUnderOrEq500 = 0, pmiDevices = 0;
+  var pmiQrSet = Object.create(null);
+  var dailyMap = Object.create(null);
+  var devRekamMap = Object.create(null);
+  var devPenMap = Object.create(null);
+  var voyMap = Object.create(null);
+  var ctryMap = Object.create(null);
+  var offMap = Object.create(null);
+  var seenDocs = Object.create(null);
+  var offQrSeen = Object.create(null);
+  var slaBuckets = Object.create(null);
+  var slaSum = 0, slaCount = 0;
+  var rekamMatchCount = 0, penMatchCount = 0;
+
+  // Iterate months newest-first so date-sorted rows naturally arrive newest-first
+  var descMonths = matchingMonths.slice().reverse();
+  for (var miIdx = 0; miIdx < descMonths.length; miIdx++) {
+    var ymKey = descMonths[miIdx];
+    var mInfo = manifest.months[ymKey];
+    var shard = (mInfo && mInfo.fileId) ? tdiReadDriveGzipById_(mInfo.fileId) : null;
+    if (!shard) continue;
+
+    // 1. Scan Rekam in this month shard
+    var rRows = shard.rekamRows || [];
+    for (var ri = 0; ri < rRows.length; ri++) {
+      var r = rRows[ri];
+      var rd = tdiIsoDate_(r[2]) || tdiIsoDate_(r[4]);
+      if (from && (!rd || rd < from)) continue;
+      if (to && (!rd || rd > to)) continue;
+      var stA = String(r[8] || '').toUpperCase();
+      var stP = String(r[12] || '').toUpperCase();
+      var effSt = stP || (stA === 'PEMBEBASAN' ? 'PEMBEBASAN' : 'PENDING');
+      if (status !== 'ALL' && effSt !== status) continue;
+      if (q) {
+        var rBlob = (String(r[1]) + ' ' + String(r[5]) + ' ' + String(r[3]) + ' ' + String(r[7]) + ' ' + String(r[10]) + ' ' + String(r[11]) + ' ' + stA + ' ' + stP).toLowerCase();
+        if (rBlob.indexOf(q) === -1) continue;
+      }
+
+      rekamMatchCount++;
+      var h1 = String(r[10] || '').toUpperCase();
+      var h2 = String(r[11] || '').toUpperCase();
+      var dCnt = (h1 ? 1 : 0) + (h2 ? 1 : 0) || 1;
+      totalHkt += dCnt;
+      if (stA === 'PEMBEBASAN') bebasLangsung++;
+      else {
+        penelitian++;
+        if (stP === 'PEMBEBASAN') hasilBebas++;
+        else if (stP === 'BILLING') hasilBilling++;
+        else if (stP === 'BPPM') hasilBppm++;
+        else pending++;
+      }
+      if (rd) {
+        if (!dailyMap[rd]) dailyMap[rd] = { date: rd, regCount: 0, hktCount: 0, pungutan: 0 };
+        dailyMap[rd].regCount++;
+        dailyMap[rd].hktCount += dCnt;
+      }
+      var rOff = String(r[7] || '').toUpperCase();
+      if (rOff && rOff !== '-') {
+        if (!offMap[rOff]) offMap[rOff] = { name: rOff, nip: String(r[6] || ''), rekamCount: 0, penQrCount: 0, penHkt: 0, billingCount: 0, underRef: 0, pungutan: 0, slaSum: 0, slaCount: 0 };
+        offMap[rOff].rekamCount++;
+        if (!offMap[rOff].nip && r[6]) offMap[rOff].nip = String(r[6]);
+      }
+      if (h1 && h1 !== '-') devRekamMap[h1] = (devRekamMap[h1] || 0) + 1;
+      if (h2 && h2 !== '-') devRekamMap[h2] = (devRekamMap[h2] || 0) + 1;
+
+      if (subtab === 'rekam') {
+        if (rekamMatchCount > chunkStart && filteredRekamOut.length < chunkSize) {
+          filteredRekamOut.push(tdiFormatRekamRowOut_(r));
+        }
+      }
+    }
+
+    // 2. Scan Penetapan in this month shard
+    var pRows = shard.penetapanRows || [];
+    for (var pi = 0; pi < pRows.length; pi++) {
+      var p = pRows[pi];
+      var pd = tdiIsoDate_(p[9]) || tdiIsoDate_(p[11]) || tdiIsoDate_(p[10]);
+      if (from && (!pd || pd < from)) continue;
+      if (to && (!pd || pd > to)) continue;
+      var pSt = String(p[17] || 'PENDING').toUpperCase();
+      if (status !== 'ALL' && pSt !== status) continue;
+      var pRef = String(p[24] || 'TIDAK ADA REFERENSI HARGA').toUpperCase();
+      if (refFilter !== 'ALL' && pRef !== refFilter) continue;
+      if (q) {
+        var pBlob = (String(p[1]) + ' ' + String(p[2]) + ' ' + String(p[3]) + ' ' + String(p[5]) + ' ' + String(p[8]) + ' ' + String(p[14]) + ' ' + String(p[15]) + ' ' + String(p[7]) + ' ' + pSt + ' ' + pRef + ' ' + String(p[22])).toLowerCase();
+        if (pBlob.indexOf(q) === -1) continue;
+      }
+
+      penMatchCount++;
+      if (pSt === 'PEMBEBASAN') regStatus.PEMBEBASAN++;
+      else if (pSt === 'BILLING') regStatus.BILLING++;
+      else if (pSt === 'BPPM') regStatus.BPPM++;
+      else regStatus.PENDING++;
+
+      if (pRef === 'SAMA DENGAN REFERENSI') refStatus.SAMA++;
+      else if (pRef === 'LEBIH BESAR DARI REFERENSI') refStatus.LEBIH_BESAR++;
+      else if (pRef === 'LEBIH KECIL DARI REFERENSI') refStatus.LEBIH_KECIL++;
+      else refStatus.TIDAK_ADA++;
+
+      var usd = tdiNum_(p[23]);
+      if (usd > 500) priceOver500++;
+      else if (usd > 0) priceUnderOrEq500++;
+
+      var qrKey = String(p[1] || p[8] || (String(p[2] || '') + '|' + pd + '|' + String(p[11] || '')));
+      if (String(p[22] || '').toLowerCase().indexOf('migran') !== -1) {
+        pmiDevices++;
+        pmiQrSet[qrKey] = true;
+      }
+
+      var merk = String(p[14] || '').toUpperCase();
+      if (merk && merk !== '-') devPenMap[merk] = (devPenMap[merk] || 0) + 1;
+      var voy = String(p[5] || '').toUpperCase();
+      if (voy && voy !== '-') voyMap[voy] = (voyMap[voy] || 0) + 1;
+      var ctry = String(p[4] || '').toUpperCase();
+      if (ctry && ctry !== '-') {
+        var cn = ctry === 'ID' ? 'IDN' : ctry;
+        ctryMap[cn] = (ctryMap[cn] || 0) + 1;
+      }
+
+      var bm = Math.round(tdiNum_(p[25]));
+      var ppn = Math.round(tdiNum_(p[26]));
+      var pph = Math.round(tdiNum_(p[27]));
+      var totP = Math.round(tdiNum_(p[28]));
+      var pOff = String(p[7] || '').toUpperCase();
+
+      var tRek = tdiParseTs_(p[11]);
+      var tPen = tdiParseTs_(p[12]);
+      var sla = null;
+      if (tRek > 0 && tPen >= tRek) {
+        var dMin = (tPen - tRek) / 60000;
+        if (dMin <= 1440) sla = Math.round(dMin * 10) / 10;
+      }
+
+      if (!seenDocs[qrKey]) {
+        seenDocs[qrKey] = { bm: bm, ppn: ppn, pph: pph, totalPungutan: totP, dateStr: pd, officer: pOff };
+        if (sla !== null) {
+          slaSum += sla;
+          slaCount++;
+          var bk = String(Math.round(sla));
+          slaBuckets[bk] = (slaBuckets[bk] || 0) + 1;
+        }
+      } else if (totP > seenDocs[qrKey].totalPungutan) {
+        seenDocs[qrKey].bm = bm;
+        seenDocs[qrKey].ppn = ppn;
+        seenDocs[qrKey].pph = pph;
+        seenDocs[qrKey].totalPungutan = totP;
+      }
+
+      if (pOff && pOff !== '-') {
+        if (!offMap[pOff]) offMap[pOff] = { name: pOff, nip: String(p[6] || ''), rekamCount: 0, penQrCount: 0, penHkt: 0, billingCount: 0, underRef: 0, pungutan: 0, slaSum: 0, slaCount: 0 };
+        var oo = offMap[pOff];
+        if (!oo.nip && p[6]) oo.nip = String(p[6]);
+        oo.penHkt++;
+        if (pRef === 'LEBIH KECIL DARI REFERENSI') oo.underRef++;
+        var oqk = pOff + '||' + qrKey;
+        if (!offQrSeen[oqk]) {
+          offQrSeen[oqk] = true;
+          oo.penQrCount++;
+          if (pSt === 'BILLING' || pSt === 'BPPM') oo.billingCount++;
+          if (sla !== null) { oo.slaSum += sla; oo.slaCount++; }
+        }
+      }
+
+      if (subtab === 'penetapan') {
+        if (sortMode === 'date') {
+          if (penMatchCount > chunkStart && filteredPenOut.length < chunkSize) {
+            filteredPenOut.push(tdiFormatPenRowOut_(p));
+          }
+        } else {
+          // Keep bounded candidate pool for custom sort (pungutan / usd / underref)
+          filteredPenOut.push(tdiFormatPenRowOut_(p));
+        }
+      }
+    }
+  }
+
+  var totalBm = 0, totalPpn = 0, totalPph = 0, totalPungutan = 0, paidDocCount = 0;
+  var docKeys = Object.keys(seenDocs);
+  for (var dk = 0; dk < docKeys.length; dk++) {
+    var dObj = seenDocs[docKeys[dk]];
+    totalBm += dObj.bm;
+    totalPpn += dObj.ppn;
+    totalPph += dObj.pph;
+    totalPungutan += dObj.totalPungutan;
+    if (dObj.totalPungutan > 0) paidDocCount++;
+    if (dObj.dateStr) {
+      if (!dailyMap[dObj.dateStr]) dailyMap[dObj.dateStr] = { date: dObj.dateStr, regCount: 0, hktCount: 0, pungutan: 0 };
+      dailyMap[dObj.dateStr].pungutan += dObj.totalPungutan;
+      if (rekamMatchCount === 0) dailyMap[dObj.dateStr].regCount++;
+    }
+    if (dObj.officer && offMap[dObj.officer]) offMap[dObj.officer].pungutan += dObj.totalPungutan;
+  }
+
+  var hasRefCount = refStatus.SAMA + refStatus.LEBIH_BESAR + refStatus.LEBIH_KECIL;
+  var totalRefEval = hasRefCount + refStatus.TIDAK_ADA;
+  var activeDevMap = Object.keys(devRekamMap).length > 0 ? devRekamMap : devPenMap;
+
+  var analytics = {
+    totalRegistrations: rekamMatchCount > 0 ? rekamMatchCount : docKeys.length,
+    totalHkt: totalHkt > 0 ? totalHkt : penMatchCount,
+    totalPenetapanHkt: penMatchCount,
+    uniquePenetapanQr: docKeys.length,
+    rekamFunnel: { bebasLangsung: bebasLangsung, penelitian: penelitian, hasilBebas: hasilBebas, hasilBilling: hasilBilling, hasilBppm: hasilBppm, pending: pending },
+    regStatusCounts: regStatus,
+    refStatusCounts: refStatus,
+    hasRefCount: hasRefCount,
+    totalRefEvaluated: totalRefEval,
+    hasRefPct: totalRefEval > 0 ? (hasRefCount / totalRefEval) * 100 : 0,
+    underRefPct: hasRefCount > 0 ? (refStatus.LEBIH_KECIL / hasRefCount) * 100 : 0,
+    priceOver500: priceOver500,
+    priceUnderOrEq500: priceUnderOrEq500,
+    pmiDevices: pmiDevices,
+    pmiQrCount: Object.keys(pmiQrSet).length,
+    totalBm: totalBm,
+    totalPpn: totalPpn,
+    totalPph: totalPph,
+    totalPungutan: totalPungutan,
+    paidDocCount: paidDocCount,
+    medianSla: tdiComputeBucketMedian_(slaBuckets, slaCount),
+    avgSla: slaCount > 0 ? Math.round((slaSum / slaCount) * 10) / 10 : null,
+    dailySeries: Object.keys(dailyMap).sort().map(function (d) { return dailyMap[d]; }),
+    topDevices: tdiTopMapEntries_(activeDevMap, 10),
+    topVoyages: tdiTopMapEntries_(voyMap, 10),
+    topCountries: tdiTopMapEntries_(ctryMap, 10)
+  };
+
+  var finalTableRows = [];
+  var finalTableTotal = 0;
+
+  if (subtab === 'officers') {
+    var offsList = Object.keys(offMap).map(function (k) {
+      var o = offMap[k];
+      return {
+        name: o.name, nip: o.nip || '-', rekamCount: o.rekamCount,
+        penQrCount: o.penQrCount, penHkt: o.penHkt, billingCount: o.billingCount,
+        underRef: o.underRef, pungutan: o.pungutan,
+        medianSla: o.slaCount > 0 ? Math.round((o.slaSum / o.slaCount) * 10) / 10 : null
+      };
+    });
+    offsList.sort(function (a, b) {
+      if (sortMode === 'underref') return b.underRef - a.underRef || b.penQrCount - a.penQrCount;
+      if (sortMode === 'pungutan') return b.pungutan - a.pungutan;
+      return (b.penQrCount + b.rekamCount) - (a.penQrCount + a.rekamCount);
+    });
+    finalTableTotal = offsList.length;
+    finalTableRows = offsList.slice(chunkStart, chunkStart + chunkSize);
+  } else if (subtab === 'rekam') {
+    finalTableTotal = rekamMatchCount;
+    finalTableRows = filteredRekamOut;
+  } else {
+    if (sortMode !== 'date') {
+      filteredPenOut.sort(function (a, b) {
+        if (sortMode === 'pungutan') return b.totalPungutan - a.totalPungutan || b.hargaPetugasUsd - a.hargaPetugasUsd;
+        if (sortMode === 'usd') return b.hargaPetugasUsd - a.hargaPetugasUsd;
+        if (sortMode === 'underref') {
+          var ua = a.hargaRefStatus === 'LEBIH KECIL DARI REFERENSI' ? 1 : 0;
+          var ub = b.hargaRefStatus === 'LEBIH KECIL DARI REFERENSI' ? 1 : 0;
+          if (ub !== ua) return ub - ua;
+          return b.hargaPetugasUsd - a.hargaPetugasUsd;
+        }
+        return (b.dateStr || '').localeCompare(a.dateStr || '') || b.totalPungutan - a.totalPungutan;
+      });
+      finalTableRows = filteredPenOut.slice(chunkStart, chunkStart + chunkSize);
+    } else {
+      finalTableRows = filteredPenOut;
+    }
+    finalTableTotal = penMatchCount;
+  }
+
+  return {
+    ok: true,
+    fastPath: false,
+    meta: meta,
+    resolvedFrom: from,
+    resolvedTo: to,
+    filteredRekamCount: rekamMatchCount,
+    filteredPenetapanCount: penMatchCount,
+    analytics: analytics,
+    subtab: subtab,
+    chunkStart: chunkStart,
+    tableTotal: finalTableTotal,
+    tableRows: finalTableRows
+  };
+}
+
+function tdiShallowCloneWithoutOfficers_(a) {
+  var out = {};
+  Object.keys(a).forEach(function (k) { if (k !== 'officers') out[k] = a[k]; });
+  return out;
+}
+
+/**
+ * On-demand export endpoint (caps at max 15,000 rows per request to stay fast on mobile).
+ */
+function tdiHandleExportImei_(req) {
+  var manifest = tdiReadManifest_();
+  if (!manifest) return { ok: false, error: 'Database IMEI belum siap.' };
+  var meta = tdiBuildMetaFromManifest_(manifest);
+  var range = tdiResolveQueryRange_(req.preset, req.dateFrom, req.dateTo, meta.minDate, meta.maxDate);
+  var from = range.from, to = range.to;
+  var status = String(req.status || 'ALL').toUpperCase();
+  var refFilter = String(req.ref || 'ALL').toUpperCase();
+  var q = String(req.search || '').trim().toLowerCase();
+  var subtab = String(req.subtab || 'penetapan').toLowerCase();
+  var maxRows = Math.max(500, Math.min(15000, Number(req.limit) || 10000));
+
+  var descMonths = Object.keys(manifest.months).sort().reverse().filter(function (ym) {
+    var info = manifest.months[ym];
+    if (from && info.maxDate && info.maxDate < from) return false;
+    if (to && info.minDate && info.minDate > to) return false;
+    return true;
+  });
+
+  var rows = [];
+  var truncated = false;
+  for (var i = 0; i < descMonths.length && !truncated; i++) {
+    var info = manifest.months[descMonths[i]];
+    var shard = info && info.fileId ? tdiReadDriveGzipById_(info.fileId) : null;
+    if (!shard) continue;
+
+    if (subtab === 'rekam') {
+      var rr = shard.rekamRows || [];
+      for (var ri = 0; ri < rr.length; ri++) {
+        var r = rr[ri];
+        var rd = tdiIsoDate_(r[2]) || tdiIsoDate_(r[4]);
+        if (from && (!rd || rd < from)) continue;
+        if (to && (!rd || rd > to)) continue;
+        var stA = String(r[8] || '').toUpperCase();
+        var stP = String(r[12] || '').toUpperCase();
+        var effSt = stP || (stA === 'PEMBEBASAN' ? 'PEMBEBASAN' : 'PENDING');
+        if (status !== 'ALL' && effSt !== status) continue;
+        if (q && (String(r[1]) + ' ' + String(r[5]) + ' ' + String(r[3]) + ' ' + String(r[7]) + ' ' + String(r[10]) + ' ' + String(r[11])).toLowerCase().indexOf(q) === -1) continue;
+        rows.push(tdiFormatRekamRowOut_(r));
+        if (rows.length >= maxRows) { truncated = true; break; }
+      }
+    } else {
+      var pr = shard.penetapanRows || [];
+      for (var pi = 0; pi < pr.length; pi++) {
+        var p = pr[pi];
+        var pd = tdiIsoDate_(p[9]) || tdiIsoDate_(p[11]) || tdiIsoDate_(p[10]);
+        if (from && (!pd || pd < from)) continue;
+        if (to && (!pd || pd > to)) continue;
+        var pSt = String(p[17] || 'PENDING').toUpperCase();
+        if (status !== 'ALL' && pSt !== status) continue;
+        var pRef = String(p[24] || 'TIDAK ADA REFERENSI HARGA').toUpperCase();
+        if (refFilter !== 'ALL' && pRef !== refFilter) continue;
+        if (q && (String(p[1]) + ' ' + String(p[2]) + ' ' + String(p[3]) + ' ' + String(p[5]) + ' ' + String(p[8]) + ' ' + String(p[14]) + ' ' + String(p[7])).toLowerCase().indexOf(q) === -1) continue;
+        rows.push(tdiFormatPenRowOut_(p));
+        if (rows.length >= maxRows) { truncated = true; break; }
+      }
+    }
+  }
+
+  return { ok: true, subtab: subtab, rows: rows, truncated: truncated, resolvedFrom: from, resolvedTo: to };
 }
 
 function tdiHandleFetchMonth_(req) {
@@ -841,106 +1754,27 @@ function tdiHandleFetchMonth_(req) {
   var limit = Math.max(1000, Math.min(20000, Number(req.limit) || 15000));
 
   var manifest = tdiReadManifest_();
-  if (!manifest) {
-    rebuildImeiFastIndex();
-    manifest = tdiReadManifest_();
-  }
   var info = manifest && manifest.months ? manifest.months[ym] : null;
-  if (!info || !info.fileId) {
-    return { ok: false, code: 'MONTH_NOT_FOUND', error: 'Data bulan ' + ym + ' tidak ditemukan.' };
-  }
+  if (!info || !info.fileId) return { ok: false, code: 'MONTH_NOT_FOUND', error: 'Data bulan ' + ym + ' tidak ditemukan.' };
 
   var shard = tdiReadDriveGzipById_(info.fileId);
-  if (!shard) {
-    return { ok: false, code: 'SHARD_READ_ERROR', error: 'Gagal membaca shard bulan ' + ym + '.' };
-  }
+  if (!shard) return { ok: false, code: 'SHARD_READ_ERROR', error: 'Gagal membaca shard bulan ' + ym + '.' };
 
   if (part === 'rekam') {
     var rAll = shard.rekamRows || [];
     var rSlice = rAll.slice(offset, offset + limit);
-    return {
-      ok: true,
-      ym: ym,
-      ver: String(info.ver || '1'),
-      part: 'rekam',
-      offset: offset,
-      total: rAll.length,
-      hasMore: offset + rSlice.length < rAll.length,
-      rows: rSlice
-    };
+    return { ok: true, ym: ym, ver: String(info.ver || '1'), part: 'rekam', offset: offset, total: rAll.length, hasMore: offset + rSlice.length < rAll.length, rows: rSlice };
   }
-
   if (part === 'penetapan') {
     var pAll = shard.penetapanRows || [];
     var pSlice = pAll.slice(offset, offset + limit);
-    return {
-      ok: true,
-      ym: ym,
-      ver: String(info.ver || '1'),
-      part: 'penetapan',
-      offset: offset,
-      total: pAll.length,
-      hasMore: offset + pSlice.length < pAll.length,
-      rows: pSlice
-    };
+    return { ok: true, ym: ym, ver: String(info.ver || '1'), part: 'penetapan', offset: offset, total: pAll.length, hasMore: offset + pSlice.length < pAll.length, rows: pSlice };
   }
-
-  return {
-    ok: true,
-    ym: ym,
-    ver: String(info.ver || '1'),
-    rekamRows: shard.rekamRows || [],
-    penetapanRows: shard.penetapanRows || []
-  };
-}
-
-/**
- * Legacy compatibility fallback for v1 clients calling fetch_bundle.
- */
-function tdiHandleFetchBundleCompat_(req) {
-  var manifest = tdiReadManifest_();
-  if (!manifest) {
-    rebuildImeiFastIndex();
-    manifest = tdiReadManifest_();
-  }
-  var meta = tdiBuildMetaFromManifest_(manifest);
-  var part = String(req.part || 'rekam').toLowerCase();
-  var offset = Math.max(0, Number(req.offset) || 0);
-  var limit = Math.max(1000, Math.min(20000, Number(req.limit) || 15000));
-
-  var keys = Object.keys(manifest.months || {}).sort().reverse();
-  var total = part === 'penetapan' ? meta.penetapanCount : meta.rekamCount;
-  var rows = [];
-  var cursor = 0;
-
-  for (var i = 0; i < keys.length && rows.length < limit; i++) {
-    var info = manifest.months[keys[i]];
-    var mCount = part === 'penetapan' ? Number(info.penCount || 0) : Number(info.rekamCount || 0);
-    if (cursor + mCount <= offset) {
-      cursor += mCount;
-      continue;
-    }
-    var shard = tdiReadDriveGzipById_(info.fileId);
-    var src = shard ? (part === 'penetapan' ? (shard.penetapanRows || []) : (shard.rekamRows || [])) : [];
-    var localStart = Math.max(0, offset - cursor);
-    var take = Math.min(src.length - localStart, limit - rows.length);
-    for (var k = 0; k < take; k++) rows.push(src[localStart + k]);
-    cursor += mCount;
-  }
-
-  return {
-    ok: true,
-    meta: meta,
-    part: part,
-    offset: offset,
-    total: total,
-    hasMore: offset + rows.length < total,
-    rows: rows
-  };
+  return { ok: true, ym: ym, ver: String(info.ver || '1'), rekamRows: shard.rekamRows || [], penetapanRows: shard.penetapanRows || [] };
 }
 
 // ---------------------------------------------------------------------------
-// Chunked Excel Upload & Fast O(1-month) Merge
+// Chunked Excel Upload & Fast O(1-month) Merge (Updates Shards + Summary Index)
 // ---------------------------------------------------------------------------
 
 function tdiHandleUploadStart_(req, username) {
@@ -990,7 +1824,6 @@ function tdiHandleUploadCommit_(req, username) {
 
   var tmpIds = sess.rekamChunkIds.concat(sess.penChunkIds);
   try {
-    // 1. Group uploaded chunks by YYYY-MM month
     var inRekamByMonth = Object.create(null);
     var inPenByMonth = Object.create(null);
     var touchedMonths = Object.create(null);
@@ -1019,8 +1852,8 @@ function tdiHandleUploadCommit_(req, username) {
       }
     }
 
-    // 2. Load or initialize Monthly Manifest
     var manifest = tdiReadManifest_();
+    var summaryIdx = null;
     if (sess.mode === 'replace') {
       if (manifest && manifest.months) {
         Object.keys(manifest.months).forEach(function (k) {
@@ -1029,19 +1862,23 @@ function tdiHandleUploadCommit_(req, username) {
           }
         });
       }
-      manifest = { version: 2, dataVersion: '0', updatedAt: tdiNowWib_(), months: {} };
-    } else if (!manifest) {
-      // First time upgrading from v1 -> build v2 manifest from existing sheet first
-      rebuildImeiFastIndex();
-      manifest = tdiReadManifest_() || { version: 2, dataVersion: '0', updatedAt: tdiNowWib_(), months: {} };
+      manifest = { version: 3, dataVersion: '0', updatedAt: tdiNowWib_(), months: {} };
+      summaryIdx = { version: 3, dataVersion: '0', updatedAt: manifest.updatedAt, months: {} };
+    } else {
+      if (!manifest) {
+        rebuildImeiFastIndex();
+        manifest = tdiReadManifest_() || { version: 3, dataVersion: '0', updatedAt: tdiNowWib_(), months: {} };
+      }
+      summaryIdx = tdiEnsureSummaryIndex_(manifest);
     }
 
     var props = PropertiesService.getScriptProperties();
     var nextVer = String((Number(props.getProperty('IMEI_DATA_VER') || manifest.dataVersion || '0') || 0) + 1);
     manifest.dataVersion = nextVer;
     manifest.updatedAt = tdiNowWib_();
+    summaryIdx.dataVersion = nextVer;
+    summaryIdx.updatedAt = manifest.updatedAt;
 
-    // 3. Merge ONLY touched month shard(s) — O(1 month)!
     var totalRekamAdded = 0, totalRekamUpdated = 0;
     var totalPenAdded = 0, totalPenUpdated = 0;
     var allAddedRekamRows = [];
@@ -1058,11 +1895,11 @@ function tdiHandleUploadCommit_(req, username) {
       var exPen = exShard ? (exShard.penetapanRows || []) : [];
 
       var merged = tdiMergeMonthData_(exRekam, inRekamByMonth[ym] || [], exPen, inPenByMonth[ym] || []);
-      var mStats = tdiComputeMonthRekap_(merged.finalRekam, merged.finalPen);
+      var mSummary = tdiBuildMonthSummaryObj_(ym, nextVer, merged.finalRekam, merged.finalPen);
 
       var newShardId = tdiWriteDriveGzip_(
         TDI_CONFIG.SHARD_PREFIX + ym + '.json.gz',
-        { version: 2, ym: ym, rekamRows: merged.finalRekam, penetapanRows: merged.finalPen },
+        { version: 3, ym: ym, rekamRows: merged.finalRekam, penetapanRows: merged.finalPen },
         prevInfo ? prevInfo.fileId : null
       );
 
@@ -1071,10 +1908,11 @@ function tdiHandleUploadCommit_(req, username) {
         ver: nextVer,
         rekamCount: merged.finalRekam.length,
         penCount: merged.finalPen.length,
-        minDate: mStats.minDate,
-        maxDate: mStats.maxDate,
-        rekap: mStats.rekap
+        minDate: mSummary.minDate,
+        maxDate: mSummary.maxDate,
+        rekap: mSummary.rekap
       };
+      summaryIdx.months[ym] = mSummary;
 
       totalRekamAdded += merged.rekamAddedRows.length;
       totalRekamUpdated += merged.rekamUpdated;
@@ -1090,10 +1928,9 @@ function tdiHandleUploadCommit_(req, username) {
       }
     }
 
-    // 4. Persist lightweight manifest FIRST (guaranteed durable in Drive Shards!)
+    tdiSaveSummaryIndex_(summaryIdx);
     var meta = tdiSaveManifest_(manifest);
 
-    // 5. Incremental Append to Google Sheet (fast O(Δ) — never rewrites old months!)
     var ss = tdiGetSpreadsheet_();
     var sheetSynced = true;
     var sheetNote = 'Sinkron';
@@ -1107,9 +1944,7 @@ function tdiHandleUploadCommit_(req, username) {
         var paOk = tdiAppendSheetRows_(ss, TDI_CONFIG.PENETAPAN_SHEET, TDI_PENETAPAN_HEADERS, allAddedPenRows, [1, 2, 3, 7, 10, 14]);
         sheetSynced = raOk && paOk;
       }
-      if (!sheetSynced) {
-        sheetNote = 'Arsip penuh di Drive Shards (batas 10 juta sel Sheets)';
-      }
+      if (!sheetSynced) sheetNote = 'Arsip penuh di Drive Shards (batas 10 juta sel Sheets)';
       tdiUpdateRekapFromManifest_(ss, manifest, sheetNote);
       tdiAppendAudit_(
         ss,
