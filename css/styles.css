@@ -2492,6 +2492,148 @@ input[type="date"].filter-input::-webkit-date-and-time-value {
   background: var(--surface-2);
 }
 
+/* ---- COMMODITY SEBARAN PETUGAS PENETAPAN (PATOPS) ---- */
+.comm-officer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.comm-off-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.comm-off-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 3px;
+}
+
+.comm-off-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.comm-off-search {
+  width: 210px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.comm-off-sort {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.comm-off-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.comm-off-stat {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.comm-off-stat-lbl {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.comm-off-stat-val {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comm-off-empty {
+  text-align: center;
+  padding: 26px 16px;
+  border: 1px dashed var(--border-2);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.comm-off-empty-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  margin-bottom: 5px;
+}
+
+.comm-off-empty-sub {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  max-width: 560px;
+  margin: 0 auto;
+  line-height: 1.55;
+}
+
+.comm-off-chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 310px;
+  margin-bottom: 14px;
+}
+
+.comm-off-share-cell {
+  min-width: 118px;
+}
+
+.comm-off-share-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.comm-off-share-track {
+  flex: 1;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+  min-width: 50px;
+}
+
+.comm-off-share-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--navy);
+}
+
+.comm-off-share-pct {
+  font-size: 11px;
+  color: var(--text-2);
+  min-width: 36px;
+  text-align: right;
+}
+
+.comm-off-foot td {
+  background: var(--surface-3);
+  border-top: 2px solid var(--border-2);
+  font-weight: 700;
+  color: var(--text);
+}
+
 /* ---- ABSEN PDTT (SHIFT MATRIX & WEEKLY ATTENDANCE) ---- */
 .pdtt-toolbar-box {
   margin-bottom: 14px;
@@ -3223,6 +3365,14 @@ html, body {
   .pdtt-shift-chip { font-size: 10.5px; padding: 3px 8px; }
   .pdtt-daily-scroll { display: none; }
   .pdtt-daily-cards { display: flex; }
+
+  /* Commodity Sebaran Petugas mobile */
+  .comm-off-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .comm-off-controls { width: 100%; }
+  .comm-off-search,
+  .comm-off-sort { width: 100%; flex: 1 1 100%; }
+  .comm-off-controls .btn { width: 100%; min-height: 40px; }
+  .comm-off-chart-wrap { height: 270px; }
 
   /* Pagination & Table Controls */
   .table-controls { width: 100%; }

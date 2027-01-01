@@ -4,7 +4,7 @@
  * Pure helper & transformation functions (NO Apps Script APIs here) so they
  * can be unit-tested in Node.js and shared cleanly inside Apps Script.
  *
- * Produces the exact 23-column unified schema used by:
+ * Produces the exact 25-column unified schema used by:
  *   - "TermiDash Commodity Live Database" (tab COMMODITY)
  *   - scripts/patops_commodity_sync.py
  *   - js/views/CommodityView.js
@@ -15,7 +15,8 @@ var TDC_HEADERS = [
   'Kebangsaan', 'No Flight', 'Airline', 'Pelabuhan Asal', 'Kode Asal',
   'Pelabuhan Tujuan', 'Tgl Kedatangan', 'Status Akhir', 'No BPPM',
   'HS Code', 'Uraian Barang', 'Qty', 'Satuan', 'Nilai Pabean',
-  'Pembebasan (USD)', 'BM Tarif (%)', 'Total Bayar'
+  'Pembebasan (USD)', 'BM Tarif (%)', 'Total Bayar',
+  'Petugas Penetapan', 'NIP Petugas'
 ];
 
 function tdcCleanText_(v, fallback) {
@@ -106,7 +107,35 @@ function tdcRowDocKey_(row) {
 }
 
 /**
- * Flatten raw PATOPS API items (from /cd or /pibk) into clean 23-column rows.
+ * Extract Petugas Penetapan (Nama + NIP) from PATOPS item.status.data array.
+ * Prioritizes status === 'PENETAPAN'; falls back to latest status entry with user.data.
+ */
+function tdcExtractOfficer_(item) {
+  var stList = (item && item.status && Array.isArray(item.status.data)) ? item.status.data : [];
+  var chosen = null;
+  var fallback = null;
+  for (var i = 0; i < stList.length; i++) {
+    var st = stList[i];
+    if (!st || !st.user || !st.user.data) continue;
+    var u = st.user.data;
+    var nm = tdcCleanText_(u.name || u.username, '');
+    if (!nm) continue;
+    if (!fallback) fallback = u;
+    if (String(st.status || '').trim().toUpperCase() === 'PENETAPAN') {
+      chosen = u;
+      break;
+    }
+  }
+  var target = chosen || fallback;
+  if (!target) return { name: '-', nip: '-' };
+  return {
+    name: tdcCleanText_(target.name || target.username, '-').toUpperCase(),
+    nip: tdcCleanText_(target.nip, '-')
+  };
+}
+
+/**
+ * Flatten raw PATOPS API items (from /cd or /pibk) into clean 25-column rows.
  * @param {string} endpoint  'cd' or 'pibk'
  * @param {Array<Object>} apiItems  array from response.data
  * @param {Object} opts  { minDate: 'YYYY-MM-DD', maxDate: 'YYYY-MM-DD', seenDocs: {} }
@@ -154,6 +183,7 @@ function tdcFlattenApiItems(endpoint, apiItems, opts) {
     var asalObj = (item.pelabuhan_asal || {}).data || {};
     var tujuanObj = (item.pelabuhan_tujuan || {}).data || {};
     var bppmObj = (item.bppm || {}).data || {};
+    var officerObj = tdcExtractOfficer_(item);
 
     var lokasi = '-';
     if (item.lokasi && typeof item.lokasi === 'object') {
@@ -189,7 +219,8 @@ function tdcFlattenApiItems(endpoint, apiItems, opts) {
         jenis, noDok, tgl, lokasi, nama, identitas, kebangsaan,
         flight, airline, namaAsal, kdAsal, namaTujuan,
         tglDatang, statusAkhir, noBppm, '-', '-', 0, '-',
-        0, isCd ? tdcCleanNum_(item.pembebasan, 0) : 0, 0, totalBayar
+        0, isCd ? tdcCleanNum_(item.pembebasan, 0) : 0, 0, totalBayar,
+        officerObj.name, officerObj.nip
       ]);
       continue;
     }
@@ -227,7 +258,8 @@ function tdcFlattenApiItems(endpoint, apiItems, opts) {
         jenis, noDok, tgl, lokasi, nama, identitas, kebangsaan,
         flight, airline, namaAsal, kdAsal, namaTujuan,
         tglDatang, statusAkhir, noBppm, hsCode, uraian, qty, sat,
-        nilaiPabean, pembebasan, bmTarif, j === 0 ? totalBayar : 0
+        nilaiPabean, pembebasan, bmTarif, j === 0 ? totalBayar : 0,
+        officerObj.name, officerObj.nip
       ]);
     }
   }
@@ -259,6 +291,7 @@ if (typeof module !== 'undefined' && module.exports) {
     tdcMergeSetCookies_: tdcMergeSetCookies_,
     tdcCookieHeader_: tdcCookieHeader_,
     tdcRowDocKey_: tdcRowDocKey_,
+    tdcExtractOfficer_: tdcExtractOfficer_,
     tdcFlattenApiItems: tdcFlattenApiItems,
     tdcSortRowsDesc: tdcSortRowsDesc
   };

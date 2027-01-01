@@ -4,7 +4,7 @@ import { DashboardView, initDashboard, applyFilters } from './views/DashboardVie
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
 import { ReportsView, initReports } from './views/ReportsView.js';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
-import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20261228g';
+import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20270101a';
 import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261228f';
 import { ImeiView, initImei, openImeiView } from './views/ImeiView.js?v=20261228h';
 import { AbsenPdttView, initAbsenPdtt, openAbsenPdtt } from './views/AbsenPdttView.js?v=20261228k';

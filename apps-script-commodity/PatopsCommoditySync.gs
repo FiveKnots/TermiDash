@@ -86,7 +86,7 @@ function syncPatopsDaily() {
  * Sync manual untuk rentang tanggal inklusif ('YYYY-MM-DD' s.d. 'YYYY-MM-DD').
  * Contoh: syncPatopsDateRange('2026-12-01', '2026-12-21')
  */
-function syncPatopsDateRange(startIso, endIso) {
+function syncPatopsDateRange(startIso, endIso, maxPagesOpt) {
   var s = String(startIso || '').trim();
   var e = String(endIso || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !/^\d{4}-\d{2}-\d{2}$/.test(e)) {
@@ -99,7 +99,7 @@ function syncPatopsDateRange(startIso, endIso) {
     endIso: e,
     allowCatchup: false,
     skipIfUnchanged: false,
-    maxPages: 30
+    maxPages: Number(maxPagesOpt) > 0 ? Number(maxPagesOpt) : 80
   });
 }
 
@@ -202,6 +202,7 @@ function onOpen() {
     .addItem('Sync Cepat Sekarang (H-2 s.d. Hari Ini)', 'menuSync2Hours_')
     .addItem('Sync Harian (H-3 s.d. H-1) Sekarang', 'menuSyncDaily_')
     .addItem('Sync Rentang Tanggal...', 'menuSyncRange_')
+    .addItem('Isi Petugas Penetapan (Backfill PATOPS)...', 'menuBackfillOfficers_')
     .addItem('Tes Koneksi PATOPS', 'testPatopsConnection')
     .addSeparator()
     .addItem('Atur Login PATOPS...', 'menuSetCredentials_')
@@ -233,6 +234,27 @@ function menuSyncRange_() {
   var r2 = ui.prompt('Sync Rentang Tanggal (2/2)', 'Tanggal AKHIR (YYYY-MM-DD), mis. ' + h1 + ':', ui.ButtonSet.OK_CANCEL);
   if (r2.getSelectedButton() !== ui.Button.OK) return;
   tdcTryAlert_(syncPatopsDateRange(r1.getResponseText().trim(), r2.getResponseText().trim()));
+}
+
+function menuBackfillOfficers_() {
+  var ui = SpreadsheetApp.getUi();
+  var today = tdcTodayWibIso_();
+  var d30 = tdcShiftIso_(today, -29);
+  var r1 = ui.prompt(
+    'Backfill Petugas Penetapan PATOPS (1/2)',
+    'Masukkan tanggal MULAI (YYYY-MM-DD) untuk memperbarui kolom Petugas Penetapan & NIP.\nContoh 30 hari terakhir: ' + d30 + ' (kosongkan untuk ' + d30 + '):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (r1.getSelectedButton() !== ui.Button.OK) return;
+  var s = r1.getResponseText().trim() || d30;
+  var r2 = ui.prompt(
+    'Backfill Petugas Penetapan PATOPS (2/2)',
+    'Masukkan tanggal AKHIR (YYYY-MM-DD).\nKosongkan untuk hari ini (' + today + '):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (r2.getSelectedButton() !== ui.Button.OK) return;
+  var e = r2.getResponseText().trim() || today;
+  tdcTryAlert_(syncPatopsDateRange(s, e, 100));
 }
 
 function menuSetCredentials_() {
@@ -459,6 +481,8 @@ function tdcRunSync_(opts) {
       tdcInitHeader_(sheet);
     } else if (sheet.getLastRow() === 0) {
       tdcInitHeader_(sheet);
+    } else {
+      tdcEnsureOfficerHeaders_(sheet);
     }
 
     // Jika mode AUTO_DAILY, cek tanggal terbaru di sheet untuk catch-up otomatis
@@ -646,6 +670,28 @@ function tdcInitHeader_(sheet) {
     .setFontColor('#FFFFFF');
 }
 
+/** Auto-tambahkan header kolom 24-25 (Petugas Penetapan & NIP Petugas) bila sheet lama masih 23 kolom. */
+function tdcEnsureOfficerHeaders_(sheet) {
+  if (sheet.getMaxColumns() < TDC_HEADERS.length) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), TDC_HEADERS.length - sheet.getMaxColumns());
+  }
+  var curHdr = sheet.getRange(1, 1, 1, TDC_HEADERS.length).getDisplayValues()[0];
+  var needsUpdate = false;
+  for (var i = 0; i < TDC_HEADERS.length; i++) {
+    if (String(curHdr[i] || '').trim() !== TDC_HEADERS[i]) {
+      needsUpdate = true;
+      break;
+    }
+  }
+  if (needsUpdate) {
+    sheet.getRange(1, 1, 1, TDC_HEADERS.length)
+      .setValues([TDC_HEADERS])
+      .setFontWeight('bold')
+      .setBackground('#1F2937')
+      .setFontColor('#FFFFFF');
+  }
+}
+
 function tdcTodayWibIso_() {
   return Utilities.formatDate(new Date(), TDC_CONFIG.TIMEZONE, 'yyyy-MM-dd');
 }
@@ -724,10 +770,11 @@ function tdcPrependRows_(sheet, rows) {
     }
   }
 
-  // Format kolom teks SEBELUM setValues: B (No Dok), F (Identitas), O (BPPM), P (HS Code)
+  // Format kolom teks SEBELUM setValues: B (No Dok), F (Identitas), O (BPPM), P (HS Code), Y (NIP Petugas)
   sheet.getRange(2, 2, n, 1).setNumberFormat('@');
   sheet.getRange(2, 6, n, 1).setNumberFormat('@');
   sheet.getRange(2, 15, n, 2).setNumberFormat('@');
+  sheet.getRange(2, 25, n, 1).setNumberFormat('@');
   // Format tanggal C (Tanggal), M (Tgl Kedatangan)
   sheet.getRange(2, 3, n, 1).setNumberFormat('yyyy-mm-dd');
   sheet.getRange(2, 13, n, 1).setNumberFormat('yyyy-mm-dd');

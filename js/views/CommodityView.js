@@ -162,6 +162,78 @@ export const CommodityView = () => {
         </div>
       </section>
 
+      <!-- SEBARAN PETUGAS PENETAPAN (PATOPS) -->
+      <section class="section-box comm-officer-section" aria-label="Sebaran Petugas Penetapan PATOPS">
+        <div class="comm-off-head">
+          <div>
+            <span class="chart-title">SEBARAN PETUGAS PENETAPAN DOKUMEN (PATOPS)</span>
+            <p class="comm-off-sub" id="comm-off-subtitle">Distribusi dokumen CD &amp; PIBK unik per petugas penetapan pada periode filter aktif.</p>
+          </div>
+          <div class="comm-off-controls">
+            <input type="search" id="comm-officer-search" class="filter-input comm-off-search" placeholder="Cari nama / NIP petugas…" autocomplete="off" />
+            <select id="comm-officer-sort" class="filter-input comm-off-sort">
+              <option value="total">Total Dokumen Tertinggi</option>
+              <option value="cd">Dokumen CD Terbanyak</option>
+              <option value="pibk">Dokumen PIBK Terbanyak</option>
+              <option value="value">Nilai Pabean Tertinggi</option>
+              <option value="bayar">Total Bayar Tertinggi</option>
+              <option value="name">Nama Petugas (A–Z)</option>
+            </select>
+            <button type="button" class="btn btn-secondary btn-sm" id="comm-officer-export" disabled>Excel Petugas</button>
+          </div>
+        </div>
+
+        <div class="comm-off-summary" id="comm-off-summary">
+          <div class="comm-off-stat">
+            <span class="comm-off-stat-lbl">Petugas Aktif</span>
+            <span class="comm-off-stat-val mono" id="comm-off-total">—</span>
+          </div>
+          <div class="comm-off-stat">
+            <span class="comm-off-stat-lbl">Dokumen Terpetakan</span>
+            <span class="comm-off-stat-val mono" id="comm-off-assigned">—</span>
+          </div>
+          <div class="comm-off-stat">
+            <span class="comm-off-stat-lbl">Rata-rata / Petugas</span>
+            <span class="comm-off-stat-val mono" id="comm-off-avg">—</span>
+          </div>
+          <div class="comm-off-stat">
+            <span class="comm-off-stat-lbl">Petugas Terbanyak</span>
+            <span class="comm-off-stat-val" id="comm-off-top">—</span>
+          </div>
+        </div>
+
+        <div id="comm-off-empty" class="comm-off-empty" hidden style="display:none;">
+          <p class="comm-off-empty-title" id="comm-off-empty-title">Data Petugas Penetapan Belum Tersedia pada Rentang Ini</p>
+          <p class="comm-off-empty-sub" id="comm-off-empty-sub">Perbarui Apps Script Commodity lalu jalankan menu <strong>TermiDash Commodity → Isi Petugas Penetapan (Backfill PATOPS)…</strong> sekali di Google Sheet agar data petugas penetapan CD &amp; PIBK langsung terisi.</p>
+        </div>
+
+        <div id="comm-off-body">
+          <div class="comm-off-chart-wrap">
+            <canvas id="chart-comm-officers"></canvas>
+          </div>
+          <div class="table-scroll">
+            <table class="detail-table comm-off-table">
+              <thead>
+                <tr>
+                  <th class="num">No</th>
+                  <th>Nama Petugas Penetapan</th>
+                  <th>NIP</th>
+                  <th class="num">CD</th>
+                  <th class="num">PIBK</th>
+                  <th class="num">Total Dok</th>
+                  <th>Porsi</th>
+                  <th class="num">Terminal (T3 / 2F)</th>
+                  <th class="num">Nilai Pabean</th>
+                  <th class="num">Total Bayar</th>
+                </tr>
+              </thead>
+              <tbody id="comm-officer-tbody"></tbody>
+              <tfoot id="comm-officer-tfoot"></tfoot>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- JASTIP / PASSENGER PROFILING TABLE -->
       <section class="section-box">
         <div class="chart-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
@@ -220,6 +292,7 @@ export const CommodityView = () => {
                 <th>Pembebasan (USD)</th>
                 <th>Tarif BM</th>
                 <th>Estimasi BM</th>
+                <th>Petugas Penetapan</th>
               </tr>
             </thead>
             <tbody id="commodity-breakdown-tbody"></tbody>
@@ -259,11 +332,14 @@ const commState = {
   activePreset: '2026',
   profPage: 1,
   itemPage: 1,
+  officerSearch: '',
+  officerSort: 'total',
   lastData: null,
   cache: new Map(),
   reqSeq: 0,
   chartHsBar: null,
   chartOriginDoughnut: null,
+  chartOfficers: null,
 };
 
 const waitNextPaint = () => new Promise(resolve => {
@@ -310,6 +386,243 @@ const renderPagination = (containerId, page, totalItems, onPage) => {
   });
 };
 
+const getFilteredSortedOfficers = (data) => {
+  const raw = Array.isArray(data?.officerStats) ? data.officerStats : [];
+  const q = (commState.officerSearch || '').trim().toLowerCase();
+  const list = q
+    ? raw.filter(o =>
+        String(o.name || '').toLowerCase().includes(q) ||
+        String(o.nip || '').toLowerCase().includes(q)
+      )
+    : raw.slice();
+
+  const sortMode = commState.officerSort || 'total';
+  list.sort((a, b) => {
+    if (sortMode === 'cd') return (b.cdDocs - a.cdDocs) || (b.totalDocs - a.totalDocs);
+    if (sortMode === 'pibk') return (b.pibkDocs - a.pibkDocs) || (b.totalDocs - a.totalDocs);
+    if (sortMode === 'value') return (b.totalValue - a.totalValue) || (b.totalDocs - a.totalDocs);
+    if (sortMode === 'bayar') return (b.totalBayar - a.totalBayar) || (b.totalDocs - a.totalDocs);
+    if (sortMode === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
+    return (b.totalDocs - a.totalDocs) || (b.totalValue - a.totalValue) || String(a.name || '').localeCompare(String(b.name || ''));
+  });
+  return list;
+};
+
+const renderOfficerDistribution = (data) => {
+  const emptyEl = document.getElementById('comm-off-empty');
+  const bodyEl = document.getElementById('comm-off-body');
+  const exportBtn = document.getElementById('comm-officer-export');
+  const tbody = document.getElementById('comm-officer-tbody');
+  const tfoot = document.getElementById('comm-officer-tfoot');
+
+  const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+  const rawStats = Array.isArray(data?.officerStats) ? data.officerStats : [];
+  const summary = data?.officerSummary || {
+    totalOfficers: rawStats.length,
+    assignedDocs: rawStats.reduce((s, o) => s + (o.totalDocs || 0), 0),
+    unassignedDocs: Math.max(0, (data?.uniqueDocs || 0) - rawStats.reduce((s, o) => s + (o.totalDocs || 0), 0)),
+    totalDocs: data?.uniqueDocs || 0,
+  };
+
+  const pctMapped = summary.totalDocs > 0 ? Math.round((summary.assignedDocs / summary.totalDocs) * 1000) / 10 : 0;
+  const avgDocs = summary.totalOfficers > 0 ? Math.round((summary.assignedDocs / summary.totalOfficers) * 10) / 10 : 0;
+  const topOff = rawStats[0];
+
+  setTxt('comm-off-total', summary.totalOfficers > 0 ? `${fmtNum(summary.totalOfficers)} petugas` : '0');
+  setTxt('comm-off-assigned', summary.totalDocs > 0 ? `${fmtNum(summary.assignedDocs)} / ${fmtNum(summary.totalDocs)} (${pctMapped}%)` : '—');
+  setTxt('comm-off-avg', summary.totalOfficers > 0 ? `${avgDocs.toLocaleString('id-ID')} dok` : '—');
+  setTxt('comm-off-top', topOff ? `${topOff.name} (${fmtNum(topOff.totalDocs)} dok)` : '—');
+
+  if (rawStats.length === 0) {
+    if (commState.chartOfficers) { commState.chartOfficers.destroy(); commState.chartOfficers = null; }
+    if (emptyEl) { emptyEl.hidden = false; emptyEl.style.display = 'block'; }
+    if (bodyEl) { bodyEl.hidden = true; bodyEl.style.display = 'none'; }
+    if (exportBtn) exportBtn.disabled = true;
+    const titleEl = document.getElementById('comm-off-empty-title');
+    const subEl = document.getElementById('comm-off-empty-sub');
+    if (titleEl && subEl) {
+      if (!data?.filteredCount) {
+        titleEl.textContent = 'Tidak Ada Dokumen pada Filter Aktif';
+        subEl.textContent = 'Ubah rentang tanggal atau filter pencarian di atas untuk melihat sebaran petugas penetapan.';
+      } else {
+        titleEl.textContent = 'Kolom Petugas Penetapan Belum Terisi pada Rentang Ini';
+        subEl.innerHTML = `Sebanyak <strong>${fmtNum(summary.totalDocs)} dokumen</strong> pada rentang ini berasal dari data sebelum kolom Petugas Penetapan ditambahkan. Perbarui Apps Script Commodity lalu klik menu <strong>TermiDash Commodity → Isi Petugas Penetapan (Backfill PATOPS)…</strong> di Google Sheet (atau tunggu sync 2 jam berikutnya).`;
+      }
+    }
+    if (tbody) tbody.innerHTML = '';
+    if (tfoot) tfoot.innerHTML = '';
+    return;
+  }
+
+  if (emptyEl) { emptyEl.hidden = true; emptyEl.style.display = 'none'; }
+  if (bodyEl) { bodyEl.hidden = false; bodyEl.style.display = ''; }
+
+  const list = getFilteredSortedOfficers(data);
+  if (exportBtn) exportBtn.disabled = list.length === 0;
+
+  const subNote = summary.unassignedDocs > 0
+    ? `Menampilkan ${fmtNum(list.length)} petugas (${fmtNum(summary.assignedDocs)} dok terpetakan · ${fmtNum(summary.unassignedDocs)} dok lama tanpa nama petugas).`
+    : `Menampilkan ${fmtNum(list.length)} petugas penetapan aktif (${fmtNum(summary.assignedDocs)} dokumen unik).`;
+  setTxt('comm-off-subtitle', subNote);
+
+  // Horizontal stacked bar chart (Top 12 officers by current sort)
+  const tc = getThemeColors();
+  const top12 = list.slice(0, 12);
+  if (commState.chartOfficers) { commState.chartOfficers.destroy(); commState.chartOfficers = null; }
+  const offCtx = document.getElementById('chart-comm-officers');
+  if (offCtx && top12.length > 0) {
+    commState.chartOfficers = new Chart(offCtx, {
+      type: 'bar',
+      data: {
+        labels: top12.map(o => o.name.length > 24 ? o.name.slice(0, 23) + '…' : o.name),
+        datasets: [
+          {
+            label: 'CD',
+            data: top12.map(o => o.cdDocs || 0),
+            backgroundColor: '#2563eb',
+            borderRadius: 4,
+            maxBarThickness: 22,
+          },
+          {
+            label: 'PIBK',
+            data: top12.map(o => o.pibkDocs || 0),
+            backgroundColor: '#059669',
+            borderRadius: 4,
+            maxBarThickness: 22,
+          },
+        ],
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: {
+            position: 'top',
+            align: 'end',
+            labels: { color: tc.text, boxWidth: 10, padding: 10, font: { size: 11 } },
+          },
+          tooltip: {
+            callbacks: {
+              afterBody: (items) => {
+                const idx = items[0]?.dataIndex;
+                const o = top12[idx];
+                if (!o) return '';
+                return `Total: ${fmtNum(o.totalDocs)} dok (${o.sharePct}%)\nNIP: ${o.nip}\nNilai Pabean: ${fmtIDR(o.totalValue)}`;
+              },
+            },
+          },
+        },
+        scales: {
+          x: { stacked: true, grid: { color: tc.grid }, ticks: { color: tc.text, precision: 0 } },
+          y: { stacked: true, grid: { display: false }, ticks: { color: tc.text, font: { size: 11 } } },
+        },
+      },
+    });
+  }
+
+  // Officer leaderboard table
+  if (tbody) {
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="10" class="text-muted" style="text-align:center;padding:20px;">Tidak ada petugas cocok dengan "${esc(commState.officerSearch)}".</td></tr>`;
+    } else {
+      const maxDocs = Math.max(1, ...list.map(o => o.totalDocs || 0));
+      tbody.innerHTML = list.map((o, idx) => {
+        const barW = Math.max(4, Math.round(((o.totalDocs || 0) / maxDocs) * 100));
+        const locStr = `T3: ${fmtNum(o.t3Docs || 0)} · 2F: ${fmtNum(o.t2fDocs || 0)}` + (o.otherLocDocs > 0 ? ` · Lain: ${fmtNum(o.otherLocDocs)}` : '');
+        return `
+          <tr>
+            <td class="num mono">${idx + 1}</td>
+            <td style="font-weight:600; white-space:nowrap;">${esc(o.name)}</td>
+            <td class="mono" style="white-space:nowrap;">${esc(o.nip || '-')}</td>
+            <td class="num mono">${fmtNum(o.cdDocs || 0)}</td>
+            <td class="num mono">${fmtNum(o.pibkDocs || 0)}</td>
+            <td class="num mono" style="font-weight:700;">${fmtNum(o.totalDocs || 0)}</td>
+            <td class="comm-off-share-cell">
+              <div class="comm-off-share-wrap">
+                <div class="comm-off-share-track"><div class="comm-off-share-fill" style="width:${barW}%"></div></div>
+                <span class="mono comm-off-share-pct">${o.sharePct}%</span>
+              </div>
+            </td>
+            <td class="num mono" style="white-space:nowrap; font-size:11.5px;">${locStr}</td>
+            <td class="num mono">${fmtIDR(o.totalValue || 0)}</td>
+            <td class="num mono" style="font-weight:600; color:var(--green, #059669);">${o.totalBayar > 0 ? fmtIDR(o.totalBayar) : '—'}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+  }
+
+  if (tfoot) {
+    if (list.length === 0) {
+      tfoot.innerHTML = '';
+    } else {
+      const sumCd = list.reduce((s, o) => s + (o.cdDocs || 0), 0);
+      const sumPibk = list.reduce((s, o) => s + (o.pibkDocs || 0), 0);
+      const sumDocs = list.reduce((s, o) => s + (o.totalDocs || 0), 0);
+      const sumT3 = list.reduce((s, o) => s + (o.t3Docs || 0), 0);
+      const sumT2f = list.reduce((s, o) => s + (o.t2fDocs || 0), 0);
+      const sumVal = list.reduce((s, o) => s + (o.totalValue || 0), 0);
+      const sumBayar = list.reduce((s, o) => s + (o.totalBayar || 0), 0);
+      tfoot.innerHTML = `
+        <tr class="comm-off-foot">
+          <td colspan="3">Grand Total (${fmtNum(list.length)} Petugas)</td>
+          <td class="num mono">${fmtNum(sumCd)}</td>
+          <td class="num mono">${fmtNum(sumPibk)}</td>
+          <td class="num mono">${fmtNum(sumDocs)}</td>
+          <td class="mono">100%</td>
+          <td class="num mono">T3: ${fmtNum(sumT3)} · 2F: ${fmtNum(sumT2f)}</td>
+          <td class="num mono">${fmtIDR(sumVal)}</td>
+          <td class="num mono">${sumBayar > 0 ? fmtIDR(sumBayar) : '—'}</td>
+        </tr>
+      `;
+    }
+  }
+};
+
+const exportOfficerExcel = () => {
+  if (!window.XLSX || !commState.lastData) return;
+  const list = getFilteredSortedOfficers(commState.lastData);
+  if (!list.length) return;
+  const XLSX = window.XLSX;
+  const aoa = [
+    ['No', 'Nama Petugas Penetapan', 'NIP Petugas', 'Dokumen CD', 'Dokumen PIBK', 'Total Dokumen', 'Porsi (%)', 'Terminal 3', 'Terminal 2F', 'Lokasi Lain', 'Total Item', 'Nilai Pabean (IDR)', 'Total Bayar (IDR)'],
+  ];
+  list.forEach((o, i) => {
+    aoa.push([
+      i + 1,
+      o.name || '-',
+      String(o.nip || '-'),
+      o.cdDocs || 0,
+      o.pibkDocs || 0,
+      o.totalDocs || 0,
+      o.sharePct || 0,
+      o.t3Docs || 0,
+      o.t2fDocs || 0,
+      o.otherLocDocs || 0,
+      o.itemCount || 0,
+      o.totalValue || 0,
+      o.totalBayar || 0,
+    ]);
+  });
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  // Keep 18-digit NIP as text string
+  for (let r = 1; r <= list.length; r++) {
+    const addr = XLSX.utils.encode_cell({ r, c: 2 });
+    if (ws[addr]) { ws[addr].t = 's'; ws[addr].z = '@'; }
+  }
+  ws['!cols'] = [
+    { wch: 5 }, { wch: 28 }, { wch: 21 }, { wch: 12 }, { wch: 12 },
+    { wch: 14 }, { wch: 10 }, { wch: 11 }, { wch: 11 }, { wch: 11 },
+    { wch: 11 }, { wch: 18 }, { wch: 18 },
+  ];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Sebaran_Petugas');
+  const from = document.getElementById('comm-date-from')?.value || 'all';
+  const to = document.getElementById('comm-date-to')?.value || 'all';
+  XLSX.writeFile(wb, `TermiDash_Sebaran_Petugas_PATOPS_${from}_sd_${to}.xlsx`);
+};
+
 const renderCommodityResponse = (data) => {
   if (!data) return;
   commState.lastData = data;
@@ -338,10 +651,11 @@ const renderCommodityResponse = (data) => {
     if (hd) hd.textContent = '—';
     if (commState.chartHsBar) { commState.chartHsBar.destroy(); commState.chartHsBar = null; }
     if (commState.chartOriginDoughnut) { commState.chartOriginDoughnut.destroy(); commState.chartOriginDoughnut = null; }
+    renderOfficerDistribution(data);
     const pt = document.getElementById('profiling-tbody');
     if (pt) pt.innerHTML = '<tr><td colspan="7" class="text-muted" style="text-align:center;padding:24px;">Tidak ada data sesuai filter.</td></tr>';
     const bt = document.getElementById('commodity-breakdown-tbody');
-    if (bt) bt.innerHTML = '<tr><td colspan="9" class="text-muted" style="text-align:center;padding:24px;">Tidak ada data sesuai filter.</td></tr>';
+    if (bt) bt.innerHTML = '<tr><td colspan="10" class="text-muted" style="text-align:center;padding:24px;">Tidak ada data sesuai filter.</td></tr>';
     renderPagination('comm-prof-pagination', 1, 0, () => {});
     renderPagination('comm-item-pagination', 1, 0, () => {});
     return;
@@ -507,6 +821,7 @@ const renderCommodityTables = (data) => {
         <td class="num">${item.exemptionUsd > 0 ? '$' + fmtNum(item.exemptionUsd) : '—'}</td>
         <td class="num">${item.bmTariff}%</td>
         <td class="num" style="font-weight:700; color:var(--green, #059669);">${fmtIDRFull(item.estimasiBm)}</td>
+        <td style="white-space:nowrap;" title="${esc(item.officerNip && item.officerNip !== '-' ? 'NIP ' + item.officerNip : '')}">${esc(item.officerName || '-')}</td>
       </tr>
     `).join('');
   }
@@ -520,7 +835,8 @@ const renderCommodityTables = (data) => {
   });
 };
 
-  // Profiling & item tables
+  // Sebaran Petugas Penetapan + Profiling & item tables
+  renderOfficerDistribution(data);
   renderCommodityTables(data);
 };
 
@@ -555,10 +871,18 @@ const clearCommodityDom = () => {
   commState.cache.clear();
   if (commState.chartHsBar) { commState.chartHsBar.destroy(); commState.chartHsBar = null; }
   if (commState.chartOriginDoughnut) { commState.chartOriginDoughnut.destroy(); commState.chartOriginDoughnut = null; }
-  ['kpi-top-hs', 'kpi-top-port', 'kpi-avg-val', 'kpi-high-val'].forEach(id => {
+  if (commState.chartOfficers) { commState.chartOfficers.destroy(); commState.chartOfficers = null; }
+  ['kpi-top-hs', 'kpi-top-port', 'kpi-avg-val', 'kpi-high-val', 'comm-off-total', 'comm-off-assigned', 'comm-off-avg', 'comm-off-top'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.textContent = '—';
   });
+  const ot = document.getElementById('comm-officer-tbody');
+  if (ot) ot.innerHTML = '';
+  const of = document.getElementById('comm-officer-tfoot');
+  if (of) of.innerHTML = '';
+  const os = document.getElementById('comm-officer-search');
+  if (os) os.value = '';
+  commState.officerSearch = '';
   const pt = document.getElementById('profiling-tbody');
   if (pt) pt.innerHTML = '';
   const bt = document.getElementById('commodity-breakdown-tbody');
@@ -765,6 +1089,16 @@ const wireCommodityControls = () => {
     commState.itemPage = 1;
     fetchCommodityView({ usePreset: false, logAudit: false, fullLoader: false });
   });
+
+  document.getElementById('comm-officer-search')?.addEventListener('input', (e) => {
+    commState.officerSearch = e.target.value || '';
+    if (commState.lastData) renderOfficerDistribution(commState.lastData);
+  });
+  document.getElementById('comm-officer-sort')?.addEventListener('change', (e) => {
+    commState.officerSort = e.target.value || 'total';
+    if (commState.lastData) renderOfficerDistribution(commState.lastData);
+  });
+  document.getElementById('comm-officer-export')?.addEventListener('click', exportOfficerExcel);
 
   document.getElementById('comm-export-csv')?.addEventListener('click', () => exportCommodityFile('csv'));
   document.getElementById('comm-export-xlsx')?.addEventListener('click', () => exportCommodityFile('xlsx'));

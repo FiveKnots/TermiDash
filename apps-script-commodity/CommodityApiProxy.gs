@@ -101,7 +101,8 @@ function rebuildFastIndex() {
   var t0 = Date.now();
   var sheet = tdApiGetCommoditySheet_();
   var lastRow = sheet.getLastRow();
-  var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
+  var numCols = Math.min(25, Math.max(23, sheet.getLastColumn()));
+  var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, numCols).getValues() : [];
 
   var allItems = [];
   var docMap = Object.create(null);
@@ -129,18 +130,23 @@ function rebuildFastIndex() {
 
     var doc = docMap[docKey];
     if (!doc) {
-      var sLower = (it.passport + ' ' + it.passengerName + ' ' + it.noDok + ' ' + it.bppm).toLowerCase();
-      // Compact 18-element tuple:
+      var sLower = (it.passport + ' ' + it.passengerName + ' ' + it.noDok + ' ' + it.bppm + ' ' + it.officerName + ' ' + it.officerNip).toLowerCase();
+      // Compact 20-element tuple:
       // [0]jenis [1]noDok [2]dateStr [3]lokasi [4]nama [5]passport [6]nat [7]flight
       // [8]airline [9]originPort [10]originCode [11]destPort [12]arrivalDate
       // [13]status [14]bppm [15]totalBayar [16]items[] [17]searchLower
+      // [18]officerName [19]officerNip
       doc = [
         it.jenis, it.noDok, it.dateStr, it.lokasi, it.passengerName, it.passport,
         it.nationality, it.flight, it.airline, it.originPort, it.originCode,
-        it.destPort, it.arrivalDate, it.status, it.bppm, 0, [], sLower
+        it.destPort, it.arrivalDate, it.status, it.bppm, 0, [], sLower,
+        it.officerName, it.officerNip
       ];
       docMap[docKey] = doc;
       docList.push(doc);
+    } else if ((!doc[18] || doc[18] === '-') && it.officerName && it.officerName !== '-') {
+      doc[18] = it.officerName;
+      doc[19] = it.officerNip;
     }
     doc[15] += (it.totalBayar || 0);
     doc[16].push([
@@ -295,6 +301,7 @@ function doGet() {
     service: 'TermiDash Commodity Private API',
     version: 3,
     fastIndex: hasIndex,
+    officerStats: true,
     status: 'ready'
   });
 }
@@ -645,6 +652,8 @@ function tdApiNormalizeRow_(r, preJenis, preDate) {
   var exemptionUsd = tdApiCellFloat_(r[20]);
   var bmTariff = tdApiCellFloat_(r[21]);
   var totalBayar = tdApiCellNum_(r[22]);
+  var officerName = tdApiCellStr_(r[23], '-').toUpperCase();
+  var officerNip = tdApiCellStr_(r[24], '-');
 
   return {
     jenis: jenis,
@@ -672,7 +681,9 @@ function tdApiNormalizeRow_(r, preJenis, preDate) {
     exemptionUsd: exemptionUsd,
     bmTariff: bmTariff,
     estimasiBm: Math.round((customsValue > 0 ? customsValue : 0) * (bmTariff / 100)),
-    totalBayar: totalBayar
+    totalBayar: totalBayar,
+    officerName: officerName,
+    officerNip: officerNip
   };
 }
 
@@ -706,9 +717,11 @@ function tdApiExpandDocsToFilteredItems_(docs, from, to, jenisFilter, searchQ) {
     if (to && (!dStr || dStr > to)) continue;
 
     var route = tdApiBuildRoute_(d[8], d[7], d[10]);
+    var offName = (d.length > 18 && d[18]) ? d[18] : '-';
+    var offNip = (d.length > 19 && d[19]) ? d[19] : '-';
     var docMatch = false;
     if (searchQ) {
-      var docBlob = (d[0] + ' ' + d[17] + ' ' + d[7] + ' ' + d[9] + ' ' + d[10]).toLowerCase();
+      var docBlob = (d[0] + ' ' + d[17] + ' ' + d[7] + ' ' + d[9] + ' ' + d[10] + ' ' + offName + ' ' + offNip).toLowerCase();
       docMatch = docBlob.indexOf(searchQ) !== -1;
     }
 
@@ -742,7 +755,10 @@ function tdApiExpandDocsToFilteredItems_(docs, from, to, jenisFilter, searchQ) {
         customsValue: it[4],
         exemptionUsd: it[5],
         bmTariff: it[6],
-        estimasiBm: it[7]
+        estimasiBm: it[7],
+        totalBayar: j === 0 ? (d[15] || 0) : 0,
+        officerName: offName,
+        officerNip: offNip
       });
     }
   }
@@ -758,7 +774,8 @@ function tdApiFilterItems_(items, from, to, jenisFilter, searchQ) {
     if (to && (!it.dateStr || it.dateStr > to)) continue;
     if (searchQ) {
       var blob = (it.jenis + ' ' + it.noDok + ' ' + it.passengerName + ' ' + it.passport + ' ' +
-        it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc).toLowerCase();
+        it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc + ' ' +
+        (it.officerName || '') + ' ' + (it.officerNip || '')).toLowerCase();
       if (blob.indexOf(searchQ) === -1) continue;
     }
     out.push(it);
@@ -781,14 +798,37 @@ function tdApiAggregateItems_(filtered, opts) {
   var hsMap = Object.create(null);
   var portMap = Object.create(null);
   var idDocMap = Object.create(null);
+  var docMetaMap = Object.create(null);
   var totalValue = 0;
   var valueCount = 0;
   var highestItem = null;
 
   for (var i = 0; i < filtered.length; i++) {
     var it = filtered[i];
-    var docSig = it.jenis + '|' + it.noDok;
+    var docSig = (it.noDok && it.noDok !== '-')
+      ? (it.jenis + '|' + it.noDok + '|' + it.dateStr)
+      : (it.jenis + '|-|' + it.dateStr + '|' + it.passport + '|' + it.passengerName);
     uniqueDocSet[docSig] = 1;
+
+    var dm = docMetaMap[docSig];
+    if (!dm) {
+      dm = {
+        jenis: it.jenis,
+        lokasi: String(it.lokasi || '-').toUpperCase(),
+        officerName: (it.officerName && it.officerName !== '-') ? it.officerName : '',
+        officerNip: (it.officerNip && it.officerNip !== '-') ? it.officerNip : '',
+        itemCount: 0,
+        totalValue: 0,
+        totalBayar: 0
+      };
+      docMetaMap[docSig] = dm;
+    } else if (!dm.officerName && it.officerName && it.officerName !== '-') {
+      dm.officerName = it.officerName;
+      dm.officerNip = (it.officerNip && it.officerNip !== '-') ? it.officerNip : '';
+    }
+    dm.itemCount++;
+    dm.totalValue += (it.customsValue || 0);
+    dm.totalBayar += (it.totalBayar || 0);
 
     if (it.hsCode && it.hsCode !== '-') {
       var h = hsMap[it.hsCode];
@@ -824,6 +864,64 @@ function tdApiAggregateItems_(filtered, opts) {
       highestItem = it;
     }
   }
+
+  // Sebaran Petugas Penetapan PATOPS (agregasi level dokumen agar multi-item = 1 dok)
+  var officerMap = Object.create(null);
+  var assignedDocs = 0;
+  var unassignedDocs = 0;
+  var docKeys = Object.keys(docMetaMap);
+  for (var dk = 0; dk < docKeys.length; dk++) {
+    var dObj = docMetaMap[docKeys[dk]];
+    if (!dObj.officerName) {
+      unassignedDocs++;
+      continue;
+    }
+    assignedDocs++;
+    var oKey = dObj.officerNip || dObj.officerName;
+    var oRec = officerMap[oKey];
+    if (!oRec) {
+      oRec = {
+        name: dObj.officerName,
+        nip: dObj.officerNip || '-',
+        totalDocs: 0,
+        cdDocs: 0,
+        pibkDocs: 0,
+        itemCount: 0,
+        totalValue: 0,
+        totalBayar: 0,
+        t3Docs: 0,
+        t2fDocs: 0,
+        otherLocDocs: 0
+      };
+      officerMap[oKey] = oRec;
+    } else if (dObj.officerName.length > oRec.name.length) {
+      oRec.name = dObj.officerName;
+    }
+    oRec.totalDocs++;
+    if (dObj.jenis === 'CD') oRec.cdDocs++;
+    else if (dObj.jenis === 'PIBK') oRec.pibkDocs++;
+    oRec.itemCount += dObj.itemCount;
+    oRec.totalValue += dObj.totalValue;
+    oRec.totalBayar += dObj.totalBayar;
+    if (dObj.lokasi.indexOf('T3') !== -1) oRec.t3Docs++;
+    else if (dObj.lokasi.indexOf('T2F') !== -1 || dObj.lokasi.indexOf('2F') !== -1) oRec.t2fDocs++;
+    else oRec.otherLocDocs++;
+  }
+
+  var officerStats = Object.keys(officerMap).map(function (k) {
+    var o = officerMap[k];
+    o.sharePct = assignedDocs > 0 ? Math.round((o.totalDocs / assignedDocs) * 1000) / 10 : 0;
+    return o;
+  }).sort(function (a, b) {
+    return (b.totalDocs - a.totalDocs) || (b.totalValue - a.totalValue) || (a.name < b.name ? -1 : 1);
+  });
+
+  var officerSummary = {
+    totalOfficers: officerStats.length,
+    assignedDocs: assignedDocs,
+    unassignedDocs: unassignedDocs,
+    totalDocs: docKeys.length
+  };
 
   var freqByPassport = Object.create(null);
   var repeatCount = 0;
@@ -895,7 +993,9 @@ function tdApiAggregateItems_(filtered, opts) {
       customsValue: it.customsValue,
       exemptionUsd: it.exemptionUsd,
       bmTariff: it.bmTariff,
-      estimasiBm: it.estimasiBm
+      estimasiBm: it.estimasiBm,
+      officerName: it.officerName || '-',
+      officerNip: it.officerNip || '-'
     };
   });
 
@@ -922,6 +1022,8 @@ function tdApiAggregateItems_(filtered, opts) {
     top8Hs: hsSorted.slice(0, 8),
     originPorts: top6Ports,
     otherPortsCount: otherPortsCount,
+    officerSummary: officerSummary,
+    officerStats: officerStats,
     pageSize: pageSize,
     chunkPages: TD_API_CONFIG.CHUNK_PAGES,
     profPage: profPage,
@@ -1285,7 +1387,8 @@ function tdApiHandleCommodity_(req, username) {
     }
     var sheet = tdApiGetCommoditySheet_();
     var lastRow = sheet.getLastRow();
-    var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
+    var numColsFb = Math.min(25, Math.max(23, sheet.getLastColumn()));
+    var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, numColsFb).getValues() : [];
     var filteredFb = [];
     for (var k = 0; k < values.length; k++) {
       var it = tdApiNormalizeRow_(values[k]);
@@ -1295,7 +1398,8 @@ function tdApiHandleCommodity_(req, username) {
       if (to && (!it.dateStr || it.dateStr > to)) continue;
       if (searchQ) {
         var blob = (it.jenis + ' ' + it.noDok + ' ' + it.passengerName + ' ' + it.passport + ' ' +
-          it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc).toLowerCase();
+          it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc + ' ' +
+          (it.officerName || '') + ' ' + (it.officerNip || '')).toLowerCase();
         if (blob.indexOf(searchQ) === -1) continue;
       }
       filteredFb.push(it);
@@ -1344,7 +1448,8 @@ function tdApiHandleCommodityExport_(req, username) {
   } else {
     var sheet = tdApiGetCommoditySheet_();
     var lastRow = sheet.getLastRow();
-    var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, 23).getValues() : [];
+    var numColsEx = Math.min(25, Math.max(23, sheet.getLastColumn()));
+    var values = (lastRow >= 2) ? sheet.getRange(2, 1, lastRow - 1, numColsEx).getValues() : [];
     items = [];
     for (var i = 0; i < values.length; i++) {
       var it = tdApiNormalizeRow_(values[i]);
@@ -1354,7 +1459,8 @@ function tdApiHandleCommodityExport_(req, username) {
       if (to && (!it.dateStr || it.dateStr > to)) continue;
       if (searchQ) {
         var blob = (it.jenis + ' ' + it.noDok + ' ' + it.passengerName + ' ' + it.passport + ' ' +
-          it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc).toLowerCase();
+          it.flight + ' ' + it.originPort + ' ' + it.originCode + ' ' + it.hsCode + ' ' + it.desc + ' ' +
+          (it.officerName || '') + ' ' + (it.officerNip || '')).toLowerCase();
         if (blob.indexOf(searchQ) === -1) continue;
       }
       items.push(it);
@@ -1386,7 +1492,9 @@ function tdApiHandleCommodityExport_(req, username) {
       'Nilai Pabean (IDR)': cur.customsValue,
       'Pembebasan (USD)': cur.exemptionUsd,
       'BM Tarif (%)': cur.bmTariff,
-      'Estimasi BM (IDR)': cur.estimasiBm
+      'Estimasi BM (IDR)': cur.estimasiBm,
+      'Petugas Penetapan': cur.officerName || '-',
+      'NIP Petugas': cur.officerNip || '-'
     });
   }
 
