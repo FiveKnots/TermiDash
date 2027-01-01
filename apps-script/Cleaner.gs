@@ -181,7 +181,9 @@ function tdPrelimDoc_(raw) {
   return tdReplaceGreek_(tdStr_(raw).replace(/[\r\n]+/g, '').trim().toUpperCase());
 }
 
-function tdFixNomorDokumen_(raw, jenis, pph, stats) {
+function tdFixNomorDokumen_(raw, jenis, pph, stats, yearOpt) {
+  var year = String(yearOpt || 2027);
+  var yearLastDigit = year.slice(-1);
   var doc = tdStr_(raw).replace(/[\r\n]+/g, '').trim();
   var g = tdReplaceGreek_(doc);
   if (g !== doc) { tdCount_(stats, 'fix_nodok_greek_homoglyph'); doc = g; }
@@ -190,21 +192,21 @@ function tdFixNomorDokumen_(raw, jenis, pph, stats) {
   var before = doc;
   doc = doc.split('/CD17/').join('/CD/');
   doc = doc.split('/T 3/').join('/T3/');
-  doc = doc.replace(/\/SH2026$/, '/SH/2026');
-  doc = doc.replace(/\/CD\/BCSH\/2026$/, '/CD/BCSH/SH/2026');
-  if (/\/050100\/202$/.test(doc)) doc = doc + '6';
+  doc = doc.replace(/\/SH(20\d{2})$/, '/SH/$1');
+  doc = doc.replace(/\/CD\/BCSH\/(20\d{2})$/, '/CD/BCSH/SH/$1');
+  if (/\/050100\/202$/.test(doc)) doc = doc + yearLastDigit;
   if (doc !== before) tdCount_(stats, 'fix_nodok_typo');
 
-  var m = doc.match(/^(\d{5})(\/CD\/(?:T2F|T3|BCSH)\/SH\/2026)$/);
+  var m = doc.match(/^(\d{5})(\/CD\/(?:T2F|T3|BCSH)\/SH\/20\d{2})$/);
   if (m) { doc = '0' + m[1] + m[2]; tdCount_(stats, 'fix_nodok_pad6_cd'); }
 
-  m = doc.match(/^(\d{6})\/CD\/HKT\/050100\/2026$/);
+  m = doc.match(/^(\d{6})\/CD\/HKT\/050100\/20\d{2}$/);
   if (m && jenis === 'PIBK' && pph > 0) { doc = m[1]; tdCount_(stats, 'fix_nodok_pibk_strip_hkt_suffix'); }
 
   if (jenis === 'PIBK' && /^\d{5}$/.test(doc)) { doc = tdPad_(doc, 6); tdCount_(stats, 'fix_nodok_pad6_pibk'); }
 
   if (jenis === 'IMEI' && /^\d{5}$/.test(doc)) {
-    doc = tdPad_(doc, 6) + '/CD/HKT/050100/2026';
+    doc = tdPad_(doc, 6) + '/CD/HKT/050100/' + year;
     tdCount_(stats, 'fix_nodok_imei_expand_short');
   }
   return doc;
@@ -220,24 +222,25 @@ function tdFixJenisDokumen_(raw, doc, pph, ppn, stats) {
   return jenis;
 }
 
-function tdFixBppm_(raw, stats) {
+function tdFixBppm_(raw, stats, yearOpt) {
+  var year = String(yearOpt || 2027);
   var b = tdStr_(raw).replace(/[\r\n]+/g, '').trim().toUpperCase();
   var before = b;
-  b = b.replace(/^26020100([A-L])/, '26050100$1');
-  b = b.replace(/^(?:266050100|260540100|265050100|2605010100|260500100|260501000)([A-L])/, '26050100$1');
-  b = b.replace(/^260501([A-L]\d{7})$/, '26050100$1');
-  b = b.replace(/^26050100BB(\d{7})$/, '26050100B$1');
-  var m = b.match(/^(26050100[A-L])(\d{4,6})$/);
+  b = b.replace(/^(2\d)020100([A-L])/, '$1050100$2');
+  b = b.replace(/^(2\d)(?:6050100|0540100|5050100|05010100|0500100|0501000)([A-L])/, '$1050100$2');
+  b = b.replace(/^(2\d)0501([A-L]\d{7})$/, '$1050100$2');
+  b = b.replace(/^(2\d)050100BB(\d{7})$/, '$1050100B$2');
+  var m = b.match(/^(2\d050100[A-L])(\d{4,6})$/);
   if (m && (m[2].length === 4 || (m[2].length === 6 && m[2].indexOf('000') !== 0))) {
     b = m[1] + tdPad_(m[2], 7);
   }
-  m = b.match(/^(26050100[A-L])0(\d{7})$/);
+  m = b.match(/^(2\d050100[A-L])0(\d{7})$/);
   if (m) b = m[1] + m[2];
-  m = b.match(/^(\d{5})(\/BPPM\/HKT\/2026)$/);
+  b = b.replace(/(\/BPPM\/HKT\/)(20\d{2})\d$/, '$1$2');
+  b = b.replace(/(\/BPPM\/HKT\/)202$/, '$1' + year);
+  m = b.match(/^(\d{5})(\/BPPM\/HKT\/20\d{2})$/);
   if (m) b = tdPad_(m[1], 6) + m[2];
-  b = b.replace(/(\/BPPM\/HKT\/)20264$/, '$12026');
-  b = b.replace(/(\/BPPM\/HKT\/)202$/, '$12026');
-  b = b.replace(/^(\d{6})\/BPPM\/HKT\/050100\/2026$/, '$1/BPPM/HKT/2026');
+  b = b.replace(/^(\d{6})\/BPPM\/HKT\/050100\/(20\d{2})$/, '$1/BPPM/HKT/$2');
   if (b !== before) tdCount_(stats, 'fix_bppm_format_typo');
   return b;
 }
@@ -314,10 +317,11 @@ function tdCleanRow_(raw, stats, warnings, ref) {
     tdCount_(stats, 'warn_sum_mismatch');
   }
 
-  var bppm = tdFixBppm_(r[3], stats);
+  var docYear = dok.y || lap.y;
+  var bppm = tdFixBppm_(r[3], stats, docYear);
   var petugas = tdStr_(r[13]).trim().toUpperCase();
   var jenis = tdFixJenisDokumen_(r[4], tdPrelimDoc_(r[2]), pph, ppn, stats);
-  var doc = tdFixNomorDokumen_(r[2], jenis, pph, stats);
+  var doc = tdFixNomorDokumen_(r[2], jenis, pph, stats, docYear);
   var sp = tdCleanSplit_(r[9], r[10], stats, warnings);
   var ket = tdStr_(r[12]).trim().toUpperCase();
   var bank = tdStr_(r[14]).trim().toUpperCase();

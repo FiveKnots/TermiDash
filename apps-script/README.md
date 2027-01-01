@@ -23,7 +23,8 @@ Script Google Apps Script untuk menarik data penerimaan secara otomatis setiap h
 
 | Peran | Spreadsheet ID | Tab |
 |---|---|---|
-| **Source (Input Admin)** | `1GGx3PihucGb9RvPCin_dIH8RUZ_qSlfYlK9nwKZDMKk` | `MASTER` |
+| **Source 2027 (Input Admin Aktif)** | `15SLPKsTHTOUyPyEmkolsqQ1ch2B3_FX3uRVuPw26C0Q` | `MASTER` |
+| **Source 2026 (Arsip Lintas Tahun)** | `1GGx3PihucGb9RvPCin_dIH8RUZ_qSlfYlK9nwKZDMKk` | `MASTER` |
 | **Target (Live Database)** | `1dUIvBnnjXMEcOBiQ5_L9erWePzIduBmsAhVRNLLOIVM` | `MASTER` (+ `SYNC_LOG`) |
 
 > **Prasyarat akses:** akun Google yang memasang trigger harus memiliki akses **Editor** pada spreadsheet Live Database dan minimal **Viewer** pada spreadsheet input admin.

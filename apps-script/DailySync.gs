@@ -20,11 +20,16 @@
  */
 
 var TD_CONFIG = {
-  // Sheet input admin (PENERIMAAN TERMINAL SMT 2 2026) — dapat diubah lewat menu / Script Properties
-  SOURCE_SPREADSHEET_ID: '1GGx3PihucGb9RvPCin_dIH8RUZ_qSlfYlK9nwKZDMKk',
+  // Sheet input admin aktif (PENERIMAAN TERMINAL 2027) — dapat diubah lewat menu / Script Properties
+  SOURCE_SPREADSHEET_ID: '15SLPKsTHTOUyPyEmkolsqQ1ch2B3_FX3uRVuPw26C0Q',
+  // Mapping per tahun agar catch-up lintas tahun (mis. 31 Des 2026 + 1 Jan 2027) otomatis baca sheet yang tepat
+  SOURCE_SPREADSHEET_ID_BY_YEAR: {
+    '2026': '1GGx3PihucGb9RvPCin_dIH8RUZ_qSlfYlK9nwKZDMKk',
+    '2027': '15SLPKsTHTOUyPyEmkolsqQ1ch2B3_FX3uRVuPw26C0Q'
+  },
   SOURCE_SHEET_NAME: 'MASTER',
 
-  // Live Database TermiDash (TermiDash Live Database 2026)
+  // Live Database TermiDash
   LIVE_SPREADSHEET_ID: '1dUIvBnnjXMEcOBiQ5_L9erWePzIduBmsAhVRNLLOIVM',
   LIVE_SHEET_NAME: 'MASTER',
   LOG_SHEET_NAME: 'SYNC_LOG',
@@ -203,11 +208,6 @@ function tdRunSync_(opts) {
     var liveSheet = liveSs.getSheetByName(TD_CONFIG.LIVE_SHEET_NAME);
     if (!liveSheet) throw new Error('Tab "' + TD_CONFIG.LIVE_SHEET_NAME + '" tidak ditemukan di Live DB.');
 
-    var sourceId = tdGetSourceId_();
-    var srcSs = SpreadsheetApp.openById(sourceId);
-    var srcSheet = srcSs.getSheetByName(TD_CONFIG.SOURCE_SHEET_NAME);
-    if (!srcSheet) throw new Error('Tab "' + TD_CONFIG.SOURCE_SHEET_NAME + '" tidak ditemukan di Source Sheet (' + sourceId + ').');
-
     // 1. Scan kolom A Live DB untuk mengetahui tanggal terakhir & posisi baris
     var liveLastRow = liveSheet.getLastRow();
     var liveDatesCol = tdReadColumnA_(liveSheet, liveLastRow); // index 0 = sheet row 2
@@ -217,14 +217,56 @@ function tdRunSync_(opts) {
       : tdComputeTargetDates_(liveDatesCol, opts.hMinus1, TD_CONFIG.MAX_CATCHUP_DAYS);
 
     var targetSet = {};
-    targetDates.forEach(function (d) { targetSet[d] = true; });
+    var datesBySourceId = {};
+    targetDates.forEach(function (d) {
+      targetSet[d] = true;
+      var sid = tdGetSourceIdForYear_(d.slice(0, 4));
+      if (!datesBySourceId[sid]) datesBySourceId[sid] = {};
+      datesBySourceId[sid][d] = true;
+    });
 
-    // 2. Scan kolom A Source Sheet untuk menemukan baris-baris yang masuk targetDates
-    var srcLastRow = srcSheet.getLastRow();
-    var srcDatesCol = tdReadColumnA_(srcSheet, srcLastRow);
-    var matchBounds = tdFindMatchingRowBounds_(srcDatesCol, targetSet);
+    // 2. Bangun index dedup dari baris Live DB yang BUKAN targetDates
+    var existingSeen = tdBuildLiveSeenKeys_(liveSheet, liveLastRow, liveDatesCol, targetSet);
 
-    if (!matchBounds) {
+    // 3. Tarik, bersihkan & deduplikasi baris dari setiap Source Sheet sesuai tahunnya
+    var allCleanedRows = [];
+    var allByDate = {};
+    var allWarnings = [];
+    var sourceIds = Object.keys(datesBySourceId);
+
+    for (var si = 0; si < sourceIds.length; si++) {
+      var sourceId = sourceIds[si];
+      var subTargetSet = datesBySourceId[sourceId];
+      var srcSs = SpreadsheetApp.openById(sourceId);
+      var srcSheet = srcSs.getSheetByName(TD_CONFIG.SOURCE_SHEET_NAME);
+      if (!srcSheet) throw new Error('Tab "' + TD_CONFIG.SOURCE_SHEET_NAME + '" tidak ditemukan di Source Sheet (' + sourceId + ').');
+
+      var srcLastRow = srcSheet.getLastRow();
+      var srcDatesCol = tdReadColumnA_(srcSheet, srcLastRow);
+      var matchBounds = tdFindMatchingRowBounds_(srcDatesCol, subTargetSet);
+      if (!matchBounds) continue;
+
+      // Baca hanya rentang baris yang cocok di Source Sheet (kolom A..Q saja, abaikan kolom R+)
+      var srcRangeRows = matchBounds.maxRow - matchBounds.minRow + 1;
+      var rawSrcRows = srcSheet.getRange(matchBounds.minRow, 1, srcRangeRows, 17).getDisplayValues();
+      totalRead += rawSrcRows.length;
+
+      var cleanedPart = tdCleanAndDedup(rawSrcRows, {
+        dates: subTargetSet,
+        seen: existingSeen,
+        firstRowNumber: matchBounds.minRow
+      });
+      totalDup += cleanedPart.duplicates.length;
+      for (var wi = 0; wi < cleanedPart.warnings.length; wi++) allWarnings.push(cleanedPart.warnings[wi]);
+      for (var ri = 0; ri < cleanedPart.rows.length; ri++) allCleanedRows.push(cleanedPart.rows[ri]);
+      Object.keys(cleanedPart.byDate).forEach(function (dt) {
+        if (!allByDate[dt]) allByDate[dt] = { rows: [], total: 0 };
+        cleanedPart.byDate[dt].rows.forEach(function (r) { allByDate[dt].rows.push(r); });
+        allByDate[dt].total += cleanedPart.byDate[dt].total;
+      });
+    }
+
+    if (totalRead === 0) {
       status = 'NO_DATA';
       notes.push('Tidak ada baris di sheet admin untuk tanggal: ' + targetDates.join(', '));
       tdAppendLog_(liveSs, opts.mode, targetDates, status, 0, 0, 0, 0, 0, Date.now() - startMs, notes.join('; '));
@@ -233,21 +275,8 @@ function tdRunSync_(opts) {
       return noDataMsg;
     }
 
-    // 3. Baca hanya rentang baris yang cocok di Source Sheet (kolom A..Q saja, abaikan PII R..T)
-    var srcRangeRows = matchBounds.maxRow - matchBounds.minRow + 1;
-    var rawSrcRows = srcSheet.getRange(matchBounds.minRow, 1, srcRangeRows, 17).getDisplayValues();
-    totalRead = rawSrcRows.length;
-
-    // 4. Bangun index dedup dari baris Live DB yang BUKAN targetDates
-    var existingSeen = tdBuildLiveSeenKeys_(liveSheet, liveLastRow, liveDatesCol, targetSet);
-
-    // 5. Bersihkan & deduplikasi baris sumber
-    var cleaned = tdCleanAndDedup(rawSrcRows, {
-      dates: targetSet,
-      seen: existingSeen,
-      firstRowNumber: matchBounds.minRow
-    });
-    totalDup = cleaned.duplicates.length;
+    tdSortRows(allCleanedRows);
+    var cleaned = { rows: allCleanedRows, byDate: allByDate, warnings: allWarnings };
 
     if (cleaned.warnings.length > 0) {
       notes.push('Warnings (' + cleaned.warnings.length + '): ' + cleaned.warnings.slice(0, 5).join(' | '));
@@ -338,6 +367,17 @@ function tdRunSync_(opts) {
 function tdGetSourceId_() {
   var prop = PropertiesService.getScriptProperties().getProperty('SOURCE_SPREADSHEET_ID');
   return prop && prop.trim() ? prop.trim() : TD_CONFIG.SOURCE_SPREADSHEET_ID;
+}
+
+function tdGetSourceIdForYear_(yearStr) {
+  var override = PropertiesService.getScriptProperties().getProperty('SOURCE_SPREADSHEET_ID');
+  override = override ? override.trim() : '';
+  var byYear = TD_CONFIG.SOURCE_SPREADSHEET_ID_BY_YEAR || {};
+  if (override && override !== byYear['2026']) {
+    if (!yearStr || !byYear[yearStr] || yearStr >= '2027') return override;
+  }
+  if (yearStr && byYear[yearStr]) return byYear[yearStr];
+  return override || TD_CONFIG.SOURCE_SPREADSHEET_ID;
 }
 
 function tdOpenLiveSpreadsheet_() {

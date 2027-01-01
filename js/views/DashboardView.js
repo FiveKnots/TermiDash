@@ -33,7 +33,9 @@ export const DashboardView = () => {
             <button type="button" class="preset-pill" data-preset="month">Bulan Terakhir</button>
             <button type="button" class="preset-pill" data-preset="smt1">SMT 1</button>
             <button type="button" class="preset-pill" data-preset="smt2">SMT 2</button>
-            <button type="button" class="preset-pill active" data-preset="ytd">YTD 2026</button>
+            <button type="button" class="preset-pill active" data-preset="ytd" id="dash-ytd-pill">YTD</button>
+            <button type="button" class="preset-pill" data-preset="2026">2026</button>
+            <button type="button" class="preset-pill" data-preset="all">Semua</button>
           </div>
           <div class="quick-export-group">
             <button type="button" class="btn btn-primary btn-sm" id="dash-quick-pdf">PDF Eksekutif</button>
@@ -236,6 +238,13 @@ export const DashboardView = () => {
 let dashboardBound = false;
 
 export const initDashboard = (appState) => {
+  if (appState.rawData && appState.rawData.length > 0) {
+    const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
+    const activeYear = (dates[dates.length - 1] || '').slice(0, 4);
+    const ytdBtn = document.getElementById('dash-ytd-pill');
+    if (ytdBtn && activeYear) ytdBtn.textContent = `YTD ${activeYear}`;
+  }
+
   if (!dashboardBound) {
     dashboardBound = true;
 
@@ -263,6 +272,7 @@ export const initDashboard = (appState) => {
       const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
       const dMin = dates[0];
       const dMax = dates[dates.length - 1];
+      const activeYear = dMax.slice(0, 4);
       const fromEl = document.getElementById('date-from');
       const toEl = document.getElementById('date-to');
       const preset = btn.dataset.preset;
@@ -280,11 +290,18 @@ export const initDashboard = (appState) => {
         fromEl.value = dMax.slice(0, 7) + '-01';
         toEl.value = dMax;
       } else if (preset === 'smt1') {
-        fromEl.value = '2026-01-01';
-        toEl.value = '2026-06-30';
+        fromEl.value = `${activeYear}-01-01`;
+        toEl.value = `${activeYear}-06-30`;
       } else if (preset === 'smt2') {
-        fromEl.value = '2026-07-01';
+        fromEl.value = `${activeYear}-07-01`;
+        toEl.value = dMax >= `${activeYear}-07-01` ? dMax : `${activeYear}-12-31`;
+      } else if (preset === 'ytd') {
+        const ytdStart = `${activeYear}-01-01`;
+        fromEl.value = dMin > ytdStart ? dMin : ytdStart;
         toEl.value = dMax;
+      } else if (preset === '2026') {
+        fromEl.value = '2026-01-01';
+        toEl.value = '2026-12-31';
       } else {
         fromEl.value = dMin;
         toEl.value = dMax;

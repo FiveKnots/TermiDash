@@ -69,7 +69,9 @@ export const ReportsView = () => {
             <button type="button" class="preset-pill" data-preset="month">Bulan Terakhir</button>
             <button type="button" class="preset-pill" data-preset="smt1">SMT 1</button>
             <button type="button" class="preset-pill" data-preset="smt2">SMT 2</button>
-            <button type="button" class="preset-pill active" data-preset="ytd">YTD 2026</button>
+            <button type="button" class="preset-pill active" data-preset="ytd" id="rep-ytd-pill">YTD</button>
+            <button type="button" class="preset-pill" data-preset="2026">2026</button>
+            <button type="button" class="preset-pill" data-preset="all">Semua</button>
           </div>
           <div class="pdf-options-inline">
             <label class="inline-toggle">
@@ -139,10 +141,16 @@ export const initReports = (appState) => {
   const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
   const minDate = dates[0];
   const maxDate = dates[dates.length - 1];
+  const activeYear = (maxDate || '').slice(0, 4);
+  const ytdStart = activeYear ? `${activeYear}-01-01` : minDate;
+  const defaultFrom = minDate > ytdStart ? minDate : ytdStart;
+
+  const repYtdBtn = document.getElementById('rep-ytd-pill');
+  if (repYtdBtn && activeYear) repYtdBtn.textContent = `YTD ${activeYear}`;
 
   const fromEl = document.getElementById('rep-date-from');
   const toEl = document.getElementById('rep-date-to');
-  if (fromEl && !fromEl.value) fromEl.value = minDate;
+  if (fromEl && !fromEl.value) fromEl.value = defaultFrom;
   if (toEl && !toEl.value) toEl.value = maxDate;
 
   const getOptions = () => {
@@ -293,6 +301,7 @@ export const initReports = (appState) => {
       const latestDates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
       const dMin = latestDates[0];
       const dMax = latestDates[latestDates.length - 1];
+      const activeYear = dMax.slice(0, 4);
 
       if (preset === 'today') {
         fromEl.value = dMax;
@@ -307,11 +316,18 @@ export const initReports = (appState) => {
         fromEl.value = dMax.slice(0, 7) + '-01';
         toEl.value = dMax;
       } else if (preset === 'smt1') {
-        fromEl.value = '2026-01-01';
-        toEl.value = '2026-06-30';
+        fromEl.value = `${activeYear}-01-01`;
+        toEl.value = `${activeYear}-06-30`;
       } else if (preset === 'smt2') {
-        fromEl.value = '2026-07-01';
+        fromEl.value = `${activeYear}-07-01`;
+        toEl.value = dMax >= `${activeYear}-07-01` ? dMax : `${activeYear}-12-31`;
+      } else if (preset === 'ytd') {
+        const ytdStart = `${activeYear}-01-01`;
+        fromEl.value = dMin > ytdStart ? dMin : ytdStart;
         toEl.value = dMax;
+      } else if (preset === '2026') {
+        fromEl.value = '2026-01-01';
+        toEl.value = '2026-12-31';
       } else {
         fromEl.value = dMin;
         toEl.value = dMax;

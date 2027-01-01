@@ -1,8 +1,8 @@
 import { Header } from './components/Header.js';
 import { Navigation, initNavigation } from './components/Navigation.js?v=20261228i';
-import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js?v=20261228';
+import { DashboardView, initDashboard, applyFilters } from './views/DashboardView.js?v=20270101b';
 import { AnalysisView, initAnalysis } from './views/AnalysisView.js';
-import { ReportsView, initReports } from './views/ReportsView.js';
+import { ReportsView, initReports } from './views/ReportsView.js?v=20270101b';
 import { KnowledgeView, initKnowledge } from './views/KnowledgeView.js';
 import { CommodityView, initCommodity, loadCommodityData } from './views/CommodityView.js?v=20270101a';
 import { PassengerLookupView, initPassengerLookup, openPassengerLookup } from './views/PassengerLookupView.js?v=20261228f';
@@ -113,7 +113,7 @@ const renderApp = () => {
           <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
         </div>
         <p class="empty-title">Memuat Database Live</p>
-        <p class="empty-sub">Menghubungkan ke TermiDash Live Database 2026…</p>
+        <p class="empty-sub">Menghubungkan ke TermiDash Live Database…</p>
       </div>
     </main>
 
@@ -152,14 +152,17 @@ const loadData = (rows, label) => {
 
   setStatus(label, 'ok');
 
-  // Set default date range to YTD (earliest date in dataset through latest date)
+  // Set default date range to YTD of latest year in dataset (e.g. 2027-01-01..dMax once 2027 data exists)
   const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
   const firstDate = dates[0] || today();
   const latestDate = dates[dates.length - 1] || today();
+  const activeYear = latestDate.slice(0, 4);
+  const ytdStart = activeYear ? `${activeYear}-01-01` : firstDate;
+  const defaultFrom = firstDate > ytdStart ? firstDate : ytdStart;
   const dateFromEl = document.getElementById('date-from');
   const dateToEl = document.getElementById('date-to');
 
-  if (dateFromEl) dateFromEl.value = firstDate;
+  if (dateFromEl) dateFromEl.value = defaultFrom;
   if (dateToEl) dateToEl.value = latestDate;
 
   const emptyState = document.getElementById('empty-state');
@@ -231,9 +234,11 @@ const initApp = async () => {
         const dates = [...new Set(appState.rawData.map(r => r.dateStr))].sort();
         const firstDate = dates[0] || today();
         const latestDate = dates[dates.length - 1] || today();
+        const activeYear = latestDate.slice(0, 4);
+        const ytdStart = activeYear ? `${activeYear}-01-01` : firstDate;
         const dateFromEl = document.getElementById('date-from');
         const dateToEl = document.getElementById('date-to');
-        if (dateFromEl) dateFromEl.value = firstDate;
+        if (dateFromEl) dateFromEl.value = firstDate > ytdStart ? firstDate : ytdStart;
         if (dateToEl) dateToEl.value = latestDate;
 
         initDashboard(appState);
