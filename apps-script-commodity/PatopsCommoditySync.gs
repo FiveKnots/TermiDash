@@ -203,6 +203,7 @@ function onOpen() {
     .addItem('Sync Harian (H-3 s.d. H-1) Sekarang', 'menuSyncDaily_')
     .addItem('Sync Rentang Tanggal...', 'menuSyncRange_')
     .addItem('Isi Petugas Penetapan (Backfill PATOPS)...', 'menuBackfillOfficers_')
+    .addItem('Hentikan Backfill Petugas', 'menuCancelBackfillOfficers_')
     .addItem('Tes Koneksi PATOPS', 'testPatopsConnection')
     .addSeparator()
     .addItem('Atur Login PATOPS...', 'menuSetCredentials_')
@@ -242,7 +243,7 @@ function menuBackfillOfficers_() {
   var d30 = tdcShiftIso_(today, -29);
   var r1 = ui.prompt(
     'Backfill Petugas Penetapan PATOPS (1/2)',
-    'Masukkan tanggal MULAI (YYYY-MM-DD) untuk memperbarui kolom Petugas Penetapan & NIP.\nContoh 30 hari terakhir: ' + d30 + ' (kosongkan untuk ' + d30 + '):',
+    'Masukkan tanggal MULAI (YYYY-MM-DD), mis. 2026-01-01 atau ' + d30 + '.\n(Aman dari timeout 6 menit: otomatis lanjut per batch di background hingga selesai).\nKosongkan untuk ' + d30 + ':',
     ui.ButtonSet.OK_CANCEL
   );
   if (r1.getSelectedButton() !== ui.Button.OK) return;
@@ -254,7 +255,11 @@ function menuBackfillOfficers_() {
   );
   if (r2.getSelectedButton() !== ui.Button.OK) return;
   var e = r2.getResponseText().trim() || today;
-  tdcTryAlert_(syncPatopsDateRange(s, e, 100));
+  tdcTryAlert_(backfillPatopsOfficers(s, e));
+}
+
+function menuCancelBackfillOfficers_() {
+  tdcTryAlert_(cancelBackfillOfficers());
 }
 
 function menuSetCredentials_() {
@@ -448,6 +453,35 @@ TdcPatopsClient_.prototype.fetchPageResilient = function (endpoint, page1Based, 
     for (var sp = startSub; sp < startSub + factor; sp++) {
       Utilities.sleep(TDC_CONFIG.DELAY_MS);
       var subItems = this.fetchPageResilient(endpoint, sp, nextSize, warnings);
+      for (var i = 0; i < subItems.length; i++) combined.push(subItems[i]);
+    }
+    return combined;
+  }
+};
+
+/**
+ * Tarik 1 halaman ringan untuk backfill petugas penetapan (tanpa include details
+ * bila tidak dibutuhkan) dengan fallback 100 -> 50 -> 25 jika server error.
+ */
+TdcPatopsClient_.prototype.fetchPageLight = function (endpoint, page1Based, size, includeStr, warnings) {
+  var inc = includeStr ? ('&include=' + includeStr) : '';
+  var url = TDC_CONFIG.API_BASE + '/' + endpoint +
+    '?q=&page=' + page1Based + '&number=' + size + inc;
+  try {
+    var payload = this.getJson(url);
+    return payload.data || [];
+  } catch (e) {
+    if (size <= 25) {
+      warnings.push(endpoint.toUpperCase() + ' page ' + page1Based + ' (size=' + size + ') dilewati: ' + e.message);
+      return [];
+    }
+    var nextSize = (size === 100) ? 50 : 25;
+    var factor = size / nextSize;
+    var startSub = (page1Based - 1) * factor + 1;
+    var combined = [];
+    for (var sp = startSub; sp < startSub + factor; sp++) {
+      Utilities.sleep(250);
+      var subItems = this.fetchPageLight(endpoint, sp, nextSize, includeStr, warnings);
       for (var i = 0; i < subItems.length; i++) combined.push(subItems[i]);
     }
     return combined;
@@ -648,6 +682,315 @@ function tdcRunSync_(opts) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Fast In-Place Auto-Resumable Officer Backfill (Aman dari Limit 6 Menit GAS)
+// ---------------------------------------------------------------------------
+
+var TDC_BACKFILL_PROP_KEY = 'TDC_OFFICER_BACKFILL_STATE';
+var TDC_BACKFILL_BUDGET_MS = 220000; // 3 menit 40 detik per batch (batas keras GAS = 6 menit)
+var TDC_BACKFILL_DELAY_MS = 250;     // Jeda halus antar halaman ringan
+
+/**
+ * Mulai backfill kolom Petugas Penetapan (X) & NIP Petugas (Y) secara in-place
+ * tanpa menghapus/menyisip baris. Bila rentang tanggal besar dan mendekati
+ * batas waktu eksekusi Apps Script, otomatis menyimpan progres & menyambung
+ * via trigger 1 menit di background sampai selesai + rebuildFastIndex().
+ */
+function backfillPatopsOfficers(startIso, endIso) {
+  var s = String(startIso || '').trim();
+  var e = String(endIso || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || !/^\d{4}-\d{2}-\d{2}$/.test(e)) {
+    throw new Error('Format tanggal harus YYYY-MM-DD, contoh: 2026-12-01');
+  }
+  if (s > e) throw new Error('Tanggal mulai tidak boleh lebih besar dari tanggal akhir.');
+
+  tdcRemoveBackfillTriggers_();
+  var initState = {
+    startIso: s,
+    endIso: e,
+    epIdx: 0,
+    page: 1,
+    useFullInclude: false,
+    batchNo: 1,
+    docsMatched: 0,
+    rowsPatched: 0,
+    pagesDone: 0
+  };
+  PropertiesService.getScriptProperties().setProperty(TDC_BACKFILL_PROP_KEY, JSON.stringify(initState));
+  return tdcRunOfficerBackfillBatch_(initState, true);
+}
+
+/** Dipanggil otomatis oleh trigger 1 menit untuk melanjutkan batch backfill berikutnya. */
+function continueBackfillOfficers() {
+  tdcRemoveBackfillTriggers_();
+  var raw = PropertiesService.getScriptProperties().getProperty(TDC_BACKFILL_PROP_KEY);
+  if (!raw) {
+    Logger.log('[TermiDash Backfill] Tidak ada state aktif; berhenti.');
+    return 'Tidak ada backfill petugas yang aktif.';
+  }
+  var state = null;
+  try { state = JSON.parse(raw); } catch (_) {}
+  if (!state || !state.startIso || !state.endIso) {
+    PropertiesService.getScriptProperties().deleteProperty(TDC_BACKFILL_PROP_KEY);
+    return 'State backfill tidak valid; dibersihkan.';
+  }
+  state.batchNo = (Number(state.batchNo) || 1) + 1;
+  return tdcRunOfficerBackfillBatch_(state, false);
+}
+
+/** Hentikan backfill petugas yang sedang berjalan di background dan bersihkan state. */
+function cancelBackfillOfficers() {
+  var removed = tdcRemoveBackfillTriggers_();
+  PropertiesService.getScriptProperties().deleteProperty(TDC_BACKFILL_PROP_KEY);
+  var msg = 'Backfill Petugas Penetapan dihentikan (' + removed + ' trigger lanjutan dihapus).';
+  Logger.log(msg);
+  return msg;
+}
+
+function tdcRemoveBackfillTriggers_() {
+  var triggers = ScriptApp.getProjectTriggers();
+  var removed = 0;
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'continueBackfillOfficers') {
+      ScriptApp.deleteTrigger(triggers[i]);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+function tdcScheduleNextBackfill_(delayMs) {
+  tdcRemoveBackfillTriggers_();
+  ScriptApp.newTrigger('continueBackfillOfficers')
+    .timeBased()
+    .after(delayMs || 60000)
+    .create();
+}
+
+function tdcRunOfficerBackfillBatch_(state, isInteractive) {
+  var startMs = Date.now();
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) {
+    if (!isInteractive) {
+      tdcScheduleNextBackfill_(120000);
+      return '[TermiDash Backfill] Sync lain sedang berjalan; dijadwalkan ulang 2 menit lagi.';
+    }
+    throw new Error('Sync komoditas lain sedang berjalan. Coba lagi beberapa saat.');
+  }
+
+  var liveSs = null;
+  var props = PropertiesService.getScriptProperties();
+  var endpoints = ['cd', 'pibk'];
+  var officerByKey = Object.create(null);
+  var warnings = [];
+  var batchDocs = 0;
+  var batchPages = 0;
+  var timedOut = false;
+
+  try {
+    liveSs = tdcOpenLiveSpreadsheet_();
+    var sheet = liveSs.getSheetByName(TDC_CONFIG.LIVE_SHEET_NAME);
+    if (!sheet || sheet.getLastRow() < 2) {
+      props.deleteProperty(TDC_BACKFILL_PROP_KEY);
+      tdcRemoveBackfillTriggers_();
+      return 'Tab COMMODITY masih kosong; jalankan sync terlebih dahulu.';
+    }
+    tdcEnsureOfficerHeaders_(sheet);
+
+    var client = new TdcPatopsClient_();
+
+    while (state.epIdx < endpoints.length) {
+      var ep = endpoints[state.epIdx];
+      var jenis = (ep === 'cd') ? 'CD' : 'PIBK';
+      var includeStr = state.useFullInclude ? TDC_CONFIG.API_INCLUDE : '';
+      var reachedOlder = false;
+
+      while (true) {
+        if (Date.now() - startMs >= TDC_BACKFILL_BUDGET_MS) {
+          timedOut = true;
+          break;
+        }
+        if (batchPages > 0) Utilities.sleep(TDC_BACKFILL_DELAY_MS);
+        var items = client.fetchPageLight(ep, state.page, TDC_CONFIG.PAGE_SIZE, includeStr, warnings);
+        batchPages++;
+        state.pagesDone = (state.pagesDone || 0) + 1;
+
+        if (!items || items.length === 0) break;
+
+        // Auto-verifikasi pada halaman pertama bahwa field status ikut terbawa tanpa include details
+        if (state.page === 1 && !state.useFullInclude) {
+          var hasStatusField = false;
+          for (var si = 0; si < items.length; si++) {
+            if (items[si] && items[si].status && items[si].status.data && items[si].status.data.length > 0) {
+              hasStatusField = true;
+              break;
+            }
+          }
+          if (!hasStatusField) {
+            state.useFullInclude = true;
+            includeStr = TDC_CONFIG.API_INCLUDE;
+            items = client.fetchPageLight(ep, 1, TDC_CONFIG.PAGE_SIZE, includeStr, warnings);
+          }
+        }
+
+        var oldestIso = '';
+        for (var i = 0; i < items.length; i++) {
+          var it = items[i];
+          if (!it) continue;
+          var tglIso = tdcIsoDate_(it.tgl_dok);
+          if (tglIso && tglIso >= '2020-01-01') {
+            if (!oldestIso || tglIso < oldestIso) oldestIso = tglIso;
+          }
+          if (tglIso && tglIso > state.endIso) continue;
+          if (!tglIso || tglIso < state.startIso) continue;
+
+          var off = tdcExtractOfficer_(it);
+          if (off.name && off.name !== '-') {
+            var noDok = tdcCleanText_(it.nomor_lengkap, '-').toUpperCase();
+            if (noDok !== '-') {
+              officerByKey[jenis + '|' + noDok + '|' + tglIso] = off;
+              officerByKey[jenis + '|' + noDok] = off;
+              batchDocs++;
+            }
+          }
+        }
+
+        state.page++;
+        if (oldestIso && oldestIso < state.startIso) {
+          reachedOlder = true;
+          break;
+        }
+      }
+
+      if (timedOut) break;
+      state.epIdx++;
+      state.page = 1;
+      if (reachedOlder) continue;
+    }
+
+    var patchedNow = tdcPatchOfficerColumnsInPlace_(sheet, officerByKey);
+    state.docsMatched = (state.docsMatched || 0) + batchDocs;
+    state.rowsPatched = (state.rowsPatched || 0) + patchedNow;
+
+    SpreadsheetApp.flush();
+
+    if (timedOut) {
+      props.setProperty(TDC_BACKFILL_PROP_KEY, JSON.stringify(state));
+      tdcScheduleNextBackfill_(60000);
+      var progNote = 'Batch #' + state.batchNo + ' (hal ' + batchPages + ', total ' + state.pagesDone + ' hal); lanjut otomatis 1 menit lagi di ' +
+        endpoints[state.epIdx].toUpperCase() + ' hal ' + state.page;
+      if (warnings.length > 0) progNote += ' | Warn: ' + warnings.length;
+      tdcAppendLog_(
+        liveSs, 'OFFICER_BACKFILL', state.startIso + ' .. ' + state.endIso, 'IN_PROGRESS',
+        state.epIdx === 0 ? batchDocs : 0, state.epIdx === 1 ? batchDocs : 0,
+        0, patchedNow, 0, Date.now() - startMs, progNote
+      );
+      var progMsg = 'Batch #' + state.batchNo + ' selesai (' + patchedNow + ' baris diperbarui; total ' + state.rowsPatched + ' baris).\n\n' +
+        'Karena rentang tanggal cukup besar, proses AKAN DILANJUTKAN OTOMATIS di background setiap 1 menit sampai tuntas (aman dari batas 6 menit Apps Script).\n' +
+        'Pantau progres di tab SYNC_LOG. Anda boleh menutup dialog ini.';
+      Logger.log(progMsg);
+      return progMsg;
+    }
+
+    // Semua endpoint selesai! Bersihkan state & trigger lanjutan, lalu rebuild Fast Index
+    props.deleteProperty(TDC_BACKFILL_PROP_KEY);
+    tdcRemoveBackfillTriggers_();
+
+    var idxNote = '';
+    try {
+      if (typeof rebuildFastIndex === 'function') {
+        rebuildFastIndex();
+        idxNote = 'FastIndex rebuilt';
+      }
+    } catch (idxErr) {
+      idxNote = 'Peringatan rebuildFastIndex: ' + idxErr;
+      Logger.log(idxNote);
+    }
+
+    var doneNote = 'Selesai dalam ' + state.batchNo + ' batch (' + state.pagesDone + ' hal, total ' + state.rowsPatched + ' baris terisi)' +
+      (idxNote ? ' | ' + idxNote : '') +
+      (warnings.length > 0 ? ' | Warn: ' + warnings.length : '');
+    tdcAppendLog_(
+      liveSs, 'OFFICER_BACKFILL', state.startIso + ' .. ' + state.endIso, warnings.length > 0 ? 'PARTIAL' : 'OK',
+      state.docsMatched, 0, 0, state.rowsPatched, 0, Date.now() - startMs, doneNote
+    );
+
+    var doneMsg = 'Backfill Petugas Penetapan SELESAI!\n\n' +
+      'Rentang: ' + state.startIso + ' s.d. ' + state.endIso + '\n' +
+      'Total batch: ' + state.batchNo + ' (' + state.pagesDone + ' halaman PATOPS)\n' +
+      'Baris COMMODITY diperbarui: ' + tdcFmtInt_(state.rowsPatched) + ' baris\n' +
+      (idxNote ? idxNote + '\n' : '') +
+      'Data Sebaran Petugas Penetapan sudah siap di tab Commodity.';
+    Logger.log(doneMsg);
+    return doneMsg;
+  } catch (err) {
+    var errText = (err && err.stack) ? err.stack : String(err);
+    Logger.log('[TermiDash Backfill] ERROR: ' + errText);
+    try {
+      if (!liveSs) liveSs = tdcOpenLiveSpreadsheet_();
+      tdcAppendLog_(
+        liveSs, 'OFFICER_BACKFILL', state.startIso + ' .. ' + state.endIso, 'ERROR',
+        batchDocs, 0, 0, 0, 0, Date.now() - startMs, String(err && err.message ? err.message : err)
+      );
+    } catch (_) {}
+    throw err;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Perbarui kolom 24-25 (Petugas Penetapan & NIP Petugas) secara in-place per chunk
+ * tanpa menghapus atau menyisip baris sehingga sangat cepat untuk puluhan ribu baris.
+ */
+function tdcPatchOfficerColumnsInPlace_(sheet, officerByKey) {
+  var keys = Object.keys(officerByKey);
+  if (keys.length === 0) return 0;
+
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return 0;
+
+  var chunk = TDC_CONFIG.CHUNK_SIZE;
+  var totalPatched = 0;
+
+  for (var start = 2; start <= lastRow; start += chunk) {
+    var count = Math.min(chunk, lastRow - start + 1);
+    var abc = sheet.getRange(start, 1, count, 3).getDisplayValues();
+    var xy = sheet.getRange(start, 24, count, 2).getDisplayValues();
+    var chunkDirty = false;
+
+    for (var i = 0; i < count; i++) {
+      var jenis = String(abc[i][0] || '').trim().toUpperCase();
+      var noDok = String(abc[i][1] || '').trim().toUpperCase();
+      if (!jenis || !noDok || noDok === '-') continue;
+      var tglIso = tdcIsoDate_(abc[i][2]);
+
+      var off = officerByKey[jenis + '|' + noDok + '|' + tglIso] || officerByKey[jenis + '|' + noDok];
+      if (!off || !off.name || off.name === '-') continue;
+
+      var curName = String(xy[i][0] || '').trim().toUpperCase();
+      var curNip = String(xy[i][1] || '').trim();
+      var nextNip = off.nip || '-';
+      if (curName !== off.name || curNip !== nextNip) {
+        xy[i][0] = off.name;
+        xy[i][1] = nextNip;
+        chunkDirty = true;
+        totalPatched++;
+      }
+    }
+
+    if (chunkDirty) {
+      sheet.getRange(start, 25, count, 1).setNumberFormat('@');
+      sheet.getRange(start, 24, count, 2).setValues(xy);
+    }
+  }
+
+  if (totalPatched > 0 && typeof tdApiInvalidateMetaCache_ === 'function') {
+    tdApiInvalidateMetaCache_();
+  }
+  return totalPatched;
 }
 
 // ---------------------------------------------------------------------------
